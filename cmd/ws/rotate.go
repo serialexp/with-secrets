@@ -24,7 +24,7 @@ func cmdRotate(args []string) error {
 	}
 
 	// Catches a mistyped current passphrase before asking for the new one.
-	u, err := unlockFactors("Current passphrase: ")
+	u, err := unlockFactors("Current passphrase: ", false)
 	if err != nil {
 		return err
 	}

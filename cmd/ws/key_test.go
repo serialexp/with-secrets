@@ -140,20 +140,24 @@ func TestTouchPrompt(t *testing.T) {
 	one, _ := multiKeyHeader(t, "primary")
 	two, _ := multiKeyHeader(t, "primary", "backup")
 	cases := []struct {
-		name  string
-		h     store.Header
-		slots []int
-		match int
-		want  string
+		name     string
+		h        store.Header
+		slots    []int
+		match    int
+		existing bool
+		want     string
 	}{
-		{"single key", one, []int{0}, 0, "Touch your YubiKey…"},
-		{"named", two, []int{0, 1}, 1, `Touch YubiKey "backup"…`},
-		{"subset", two, []int{1}, 0, `Touch YubiKey "backup"…`},
-		{"unidentified", two, []int{0, 1}, -1, "Touch your YubiKey…"},
+		{"single key", one, []int{0}, 0, false, "Touch your YubiKey…"},
+		{"named", two, []int{0, 1}, 1, false, `Touch YubiKey "backup"…`},
+		{"subset", two, []int{1}, 0, false, `Touch YubiKey "backup"…`},
+		{"unidentified", two, []int{0, 1}, -1, false, "Touch your YubiKey…"},
+		{"adding: single existing key", one, []int{0}, 0, true, `Touch your existing YubiKey "primary"…`},
+		{"adding: one of several", two, []int{0, 1}, 1, true, `Touch your existing YubiKey "backup"…`},
+		{"adding: unidentified", one, []int{0}, -1, true, "Touch your existing YubiKey…"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := touchPrompt(c.h, c.slots, c.match); got != c.want {
+			if got := touchPrompt(c.h, c.slots, c.match, c.existing); got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})

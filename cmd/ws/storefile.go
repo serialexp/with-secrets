@@ -135,14 +135,20 @@ type touched struct {
 // h, retrying while none is plugged in. The caller owns (and must Zero) the
 // returned hmacOut.
 func touchAny(h store.Header) (touched, error) {
-	return touchSlots(h, nil, promptReconnectKey)
+	return touchSlots(h, nil, false, promptReconnectKey)
+}
+
+// touchExisting is touchAny while a new YubiKey is (or will be) plugged in
+// too: the prompt says to touch the existing one.
+func touchExisting(h store.Header) (touched, error) {
+	return touchSlots(h, nil, true, promptReconnectKey)
 }
 
 // touchSlot asks for a touch on the YubiKey in slot i of h, retrying while it
 // isn't plugged in. The caller owns (and must Zero) the returned hmacOut.
 func touchSlot(h store.Header, i int) (touched, error) {
 	label := h.Slots[i].Label
-	return touchSlots(h, []int{i}, func(err error) bool {
+	return touchSlots(h, []int{i}, false, func(err error) bool {
 		if errors.Is(err, fido.ErrNotRegistered) {
 			return promptRetry(fmt.Sprintf("YubiKey %q isn't plugged in. Plug it in", label))
 		}
@@ -152,8 +158,9 @@ func touchSlot(h store.Header, i int) (touched, error) {
 
 // touchSlots asks for a touch on a connected YubiKey holding one of the given
 // slots of h (all slots when slots is nil). The key is found silently first, so
-// the prompt can name it; reconnect handles a missing key (see touchWithRetry).
-func touchSlots(h store.Header, slots []int, reconnect func(error) bool) (touched, error) {
+// the prompt can name it; existing makes the prompt say "existing" (see
+// touchPrompt). reconnect handles a missing key (see touchWithRetry).
+func touchSlots(h store.Header, slots []int, existing bool, reconnect func(error) bool) (touched, error) {
 	if slots == nil {
 		for i := range h.Slots {
 			slots = append(slots, i)
@@ -172,7 +179,7 @@ func touchSlots(h store.Header, slots []int, reconnect func(error) bool) (touche
 		if err != nil {
 			return touched{}, err
 		}
-		fmt.Fprintln(os.Stderr, touchPrompt(h, slots, dev.Match))
+		fmt.Fprintln(os.Stderr, touchPrompt(h, slots, dev.Match, existing))
 		i, out, err := dev.HMACSecret(h.HMACSalt, cdh)
 		if err != nil {
 			return touched{}, err
@@ -181,13 +188,23 @@ func touchSlots(h store.Header, slots []int, reconnect func(error) bool) (touche
 	}, reconnect)
 }
 
-// touchPrompt names the key to touch when the store has more than one and the
-// silent check identified it (match indexes slots).
-func touchPrompt(h store.Header, slots []int, match int) string {
-	if len(h.Slots) > 1 && match >= 0 {
-		return fmt.Sprintf("Touch YubiKey %q…", h.Slots[slots[match]].Label)
+// touchPrompt says which key to touch. It names the key when the silent check
+// identified it (match indexes slots) and the name helps: the store has
+// several keys, or existing is set because a new, unregistered key is plugged
+// in alongside (adding a key), where "your YubiKey" would be ambiguous.
+func touchPrompt(h store.Header, slots []int, match int, existing bool) string {
+	which := "your YubiKey"
+	if existing {
+		which = "your existing YubiKey"
 	}
-	return "Touch your YubiKey…"
+	if match >= 0 && (len(h.Slots) > 1 || existing) {
+		label := h.Slots[slots[match]].Label
+		if existing {
+			return fmt.Sprintf("Touch %s %q…", which, label)
+		}
+		return fmt.Sprintf("Touch YubiKey %q…", label)
+	}
+	return "Touch " + which + "…"
 }
 
 // touchKey performs a touch on any registered YubiKey and returns the store's
@@ -257,9 +274,10 @@ func (u *unlocked) zero() {
 }
 
 // unlockFactors reads the store, warns if it needs a re-key, prompts for the
-// passphrase and performs a touch, and checks the two open the store. The
-// caller must zero() the result. Ordinary commands use unlock instead.
-func unlockFactors(prompt string) (*unlocked, error) {
+// passphrase and performs a touch, and checks the two open the store. existing
+// asks for the touch as "your existing YubiKey" (see touchPrompt). The caller
+// must zero() the result. Ordinary commands use unlock instead.
+func unlockFactors(prompt string, existing bool) (*unlocked, error) {
 	f, err := readStore()
 	if err != nil {
 		return nil, err
@@ -271,7 +289,11 @@ func unlockFactors(prompt string) (*unlocked, error) {
 	}
 	u := &unlocked{f: f, passKey: store.DerivePassKey(pass, f.h)}
 	store.Zero(pass)
-	if u.touch, err = touchAny(f.h); err != nil {
+	touch := touchAny
+	if existing {
+		touch = touchExisting
+	}
+	if u.touch, err = touch(f.h); err != nil {
 		u.zero()
 		return nil, err
 	}

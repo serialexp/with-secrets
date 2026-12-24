@@ -100,7 +100,8 @@ func cmdKeyAdd(args []string) error {
 		return err
 	}
 
-	u, err := unlockFactors("Passphrase: ")
+	fmt.Fprintln(os.Stderr, "First unlock the store with your existing YubiKey; then the new one is registered.")
+	u, err := unlockFactors("Passphrase: ", true)
 	if err != nil {
 		return err
 	}
@@ -251,7 +252,7 @@ func cmdKeyRm(args []string) error {
 		}
 	}
 
-	u, err := unlockFactors("Passphrase: ")
+	u, err := unlockFactors("Passphrase: ", false)
 	if err != nil {
 		return err
 	}
@@ -284,7 +285,7 @@ func cmdKeyRekey(args []string) error {
 	if len(args) != 0 {
 		return errors.New("usage: with-secrets key rekey")
 	}
-	u, err := unlockFactors("Passphrase: ")
+	u, err := unlockFactors("Passphrase: ", false)
 	if err != nil {
 		return err
 	}
