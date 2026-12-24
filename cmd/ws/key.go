@@ -133,10 +133,16 @@ func enrollKey(exclude [][]byte, hmacSalt []byte) (credID, hmacOut []byte, err e
 	if err != nil {
 		return nil, nil, err
 	}
-	fmt.Fprintln(os.Stderr, "Registering the new YubiKey — touch it (1/2)…")
 	credID, err = touchWithRetry(func() ([]byte, error) {
-		return fido.Enroll(cdh, exclude)
-	}, promptReconnectKey)
+		dev, err := fido.FindNew(exclude)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintln(os.Stderr, "Registering the new YubiKey — touch it (1/2)…")
+		return dev.Enroll(cdh)
+	}, func(err error) bool {
+		return promptRetry(enrollReconnectMessage(err, exclude != nil))
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -158,6 +164,17 @@ func enrollKey(exclude [][]byte, hmacSalt []byte) (credID, hmacOut []byte, err e
 		return nil, nil, err
 	}
 	return credID, t.hmacOut, nil
+}
+
+// enrollReconnectMessage is reconnectMessage while looking for the key to
+// register. When adding to a store (adding), the registered key was just
+// touched to unlock it, so the likely situation is that the new key simply
+// isn't plugged in yet.
+func enrollReconnectMessage(err error, adding bool) string {
+	if adding && errors.Is(err, fido.ErrNoNewDevice) {
+		return "Now plug in the new YubiKey (the one you just touched can stay plugged in). If it's in already, unplug it and plug it back in"
+	}
+	return reconnectMessage(err)
 }
 
 // rekeyChoice is whether `key rm` should also re-key.

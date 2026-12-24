@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"with-secrets/internal/fido"
 	"with-secrets/internal/store"
 )
 
@@ -288,5 +289,21 @@ func checkErr(t *testing.T, err, want error) {
 		}
 	case !errors.Is(err, want):
 		t.Fatalf("got %v, want %v", err, want)
+	}
+}
+
+func TestEnrollReconnectMessage(t *testing.T) {
+	adding := enrollReconnectMessage(fido.ErrNoNewDevice, true)
+	if !strings.HasPrefix(adding, "Now plug in the new YubiKey") {
+		t.Errorf("adding, no new key: %q", adding)
+	}
+	if got := enrollReconnectMessage(fido.ErrNoDevice, true); got != reconnectMessage(fido.ErrNoDevice) {
+		t.Errorf("adding, no device: %q", got)
+	}
+	if got := enrollReconnectMessage(fido.ErrSeveralNewDevices, true); got != reconnectMessage(fido.ErrSeveralNewDevices) {
+		t.Errorf("adding, several new: %q", got)
+	}
+	if got := enrollReconnectMessage(fido.ErrNoDevice, false); got != reconnectMessage(fido.ErrNoDevice) {
+		t.Errorf("init, no device: %q", got)
 	}
 }

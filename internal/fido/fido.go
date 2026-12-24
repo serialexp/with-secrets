@@ -3,9 +3,10 @@
 //
 // Two operations are exposed:
 //
-//   - Enroll creates a non-resident credential carrying the hmac-secret
-//     extension and returns its credential id. Run once per YubiKey registered
-//     with a store.
+//   - FindNew picks the connected key not yet registered with a store, and
+//     NewDevice.Enroll creates a non-resident credential carrying the
+//     hmac-secret extension on it and returns its credential id. Run once per
+//     YubiKey registered with a store.
 //   - Find picks a connected key holding one of the store's credentials, and
 //     Device.HMACSecret feeds it a salt and returns the deterministic 32-byte
 //     hmac-secret output.
@@ -16,7 +17,7 @@
 // Several YubiKeys may be plugged in at once. Before asking for a touch, each
 // connected authenticator is checked silently (an assertion with user presence
 // off, which needs no touch and yields no secret) for which of the store's
-// credentials it holds. Find then picks a registered key and Enroll the one
+// credentials it holds. Find then picks a registered key and FindNew the one
 // key that is not yet registered, so adding a key needs no unplugging.
 package fido
 
@@ -259,32 +260,45 @@ func probeAll(creds [][]byte) ([]devState, error) {
 	return states, nil
 }
 
-// Enroll creates a non-resident hmac-secret credential and returns its id.
-// Requires a physical touch. clientDataHash is a caller-supplied 32-byte value
-// (its content is irrelevant here; we do not verify attestation).
-//
-// exclude lists the store's existing credentials: the credential is created on
-// the one connected authenticator that holds none of them (ErrNoNewDevice if
-// there is none, ErrSeveralNewDevices if that is ambiguous), and the list is
-// also handed to the authenticator, which refuses to enroll twice.
-func Enroll(clientDataHash []byte, exclude [][]byte) ([]byte, error) {
-	if len(clientDataHash) != clientDataHashLen {
-		return nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
-	}
+// NewDevice is a connected YubiKey chosen by FindNew to enroll a credential on.
+type NewDevice struct {
+	path    string
+	exclude [][]byte
+	checked bool
+}
+
+// FindNew silently (no touch) picks the one connected authenticator holding
+// none of exclude (the store's existing credentials; nil for a new store).
+// Returns ErrNoDevice when nothing is connected, ErrNoNewDevice when every
+// connected key is registered, and ErrSeveralNewDevices when it is ambiguous.
+func FindNew(exclude [][]byte) (NewDevice, error) {
 	states, err := probeAll(exclude)
 	if err != nil {
-		return nil, err
+		return NewDevice{}, err
 	}
 	path, checked, err := pickEnrollDevice(states)
 	if err != nil {
-		return nil, err
+		return NewDevice{}, err
 	}
-	dev, closeDev, err := openDevice(path)
+	return NewDevice{path: path, exclude: exclude, checked: checked}, nil
+}
+
+// Enroll creates a non-resident hmac-secret credential on this key and returns
+// its id. Requires a physical touch. clientDataHash is a caller-supplied
+// 32-byte value (its content is irrelevant here; we do not verify
+// attestation). The store's credentials are also handed to the authenticator
+// as an exclude list, so it refuses to enroll twice.
+func (d NewDevice) Enroll(clientDataHash []byte) ([]byte, error) {
+	if len(clientDataHash) != clientDataHashLen {
+		return nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
+	}
+	dev, closeDev, err := openDevice(d.path)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDev()
-	if exclude, err = excludeList(exclude, checked, maxCredList(dev)); err != nil {
+	exclude, err := excludeList(d.exclude, d.checked, maxCredList(dev))
+	if err != nil {
 		return nil, err
 	}
 

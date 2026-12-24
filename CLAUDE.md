@@ -46,7 +46,7 @@ path returns `ErrNeedsMigration`.
 
 Before each touch, `fido.Find` silently probes the plugged-in devices
 (assertion with user presence off, no extension) to pick the one holding a
-store credential, so the prompt can name it; `fido.Enroll` picks the single
+store credential, so the prompt can name it; `fido.FindNew` picks the single
 device holding none of the store's credentials.
 
 ## Layout
