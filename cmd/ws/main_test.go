@@ -55,7 +55,7 @@ func TestTouchWithRetrySucceedsFirstTry(t *testing.T) {
 	reconnects := 0
 	out, err := touchWithRetry(
 		func() ([]byte, error) { return []byte("ok"), nil },
-		func() bool { reconnects++; return true },
+		func(error) bool { reconnects++; return true },
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -78,7 +78,7 @@ func TestTouchWithRetryRetriesUntilDevicePresent(t *testing.T) {
 			}
 			return []byte("ok"), nil
 		},
-		func() bool { return true },
+		func(error) bool { return true },
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -95,7 +95,7 @@ func TestTouchWithRetryGivesUp(t *testing.T) {
 	attempts := 0
 	_, err := touchWithRetry(
 		func() ([]byte, error) { attempts++; return nil, fido.ErrNoDevice },
-		func() bool { return false }, // user gives up immediately
+		func(error) bool { return false }, // user gives up immediately
 	)
 	if !errors.Is(err, fido.ErrNoDevice) {
 		t.Fatalf("got %v, want ErrNoDevice", err)
@@ -110,7 +110,7 @@ func TestTouchWithRetryPassesThroughOtherErrors(t *testing.T) {
 	reconnects := 0
 	_, err := touchWithRetry(
 		func() ([]byte, error) { return nil, sentinel },
-		func() bool { reconnects++; return true },
+		func(error) bool { reconnects++; return true },
 	)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("got %v, want sentinel", err)
@@ -276,5 +276,57 @@ func TestMaskCtrlCInterrupts(t *testing.T) {
 	_, _, _, err := feed("ab\x03")
 	if !errors.Is(err, errInterrupted) {
 		t.Errorf("err = %v, want errInterrupted", err)
+	}
+}
+
+func TestTouchWithRetryRetriesOnDeviceChoiceErrors(t *testing.T) {
+	for _, sentinel := range []error{fido.ErrNoDevice, fido.ErrNotRegistered, fido.ErrNoNewDevice, fido.ErrSeveralNewDevices, fido.ErrUncheckable} {
+		t.Run(sentinel.Error(), func(t *testing.T) {
+			var seen []error
+			attempts := 0
+			out, err := touchWithRetry(
+				func() (int, error) {
+					attempts++
+					if attempts == 1 {
+						return 0, fmt.Errorf("wrapped: %w", sentinel)
+					}
+					return 42, nil
+				},
+				func(err error) bool { seen = append(seen, err); return true },
+			)
+			if err != nil || out != 42 {
+				t.Fatalf("got (%d, %v), want (42, nil)", out, err)
+			}
+			if len(seen) != 1 || !errors.Is(seen[0], sentinel) {
+				t.Fatalf("reconnect saw %v, want one %v", seen, sentinel)
+			}
+		})
+	}
+}
+
+func TestReconnectMessage(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string // substring; "" means no message
+	}{
+		{nil, ""},
+		{errors.New("boom"), ""},
+		{fido.ErrNoDevice, "No YubiKey detected"},
+		{fmt.Errorf("x: %w", fido.ErrNotRegistered), "registered one"},
+		{fido.ErrNoNewDevice, "Plug in the new one"},
+		{fido.ErrSeveralNewDevices, "Leave only the new one"},
+		{fido.ErrUncheckable, "Unplug the ones not registered"},
+	}
+	for _, c := range cases {
+		got := reconnectMessage(c.err)
+		if c.want == "" {
+			if got != "" {
+				t.Errorf("reconnectMessage(%v) = %q, want none", c.err, got)
+			}
+			continue
+		}
+		if !strings.Contains(got, c.want) {
+			t.Errorf("reconnectMessage(%v) = %q, want it to contain %q", c.err, got, c.want)
+		}
 	}
 }

@@ -4,12 +4,20 @@
 // Two operations are exposed:
 //
 //   - Enroll creates a non-resident credential carrying the hmac-secret
-//     extension and returns its credential id. Run once, at store creation.
-//   - HMACSecret feeds a salt to that credential and returns the deterministic
-//     32-byte hmac-secret output.
+//     extension and returns its credential id. Run once per YubiKey registered
+//     with a store.
+//   - Find picks a connected key holding one of the store's credentials, and
+//     Device.HMACSecret feeds it a salt and returns the deterministic 32-byte
+//     hmac-secret output.
 //
 // Both require a physical touch. The credential's private key never leaves the
 // device; the credential id is not secret and is stored in the envelope header.
+//
+// Several YubiKeys may be plugged in at once. Before asking for a touch, each
+// connected authenticator is checked silently (an assertion with user presence
+// off, which needs no touch and yields no secret) for which of the store's
+// credentials it holds. Find then picks a registered key and Enroll the one
+// key that is not yet registered, so adding a key needs no unplugging.
 package fido
 
 /*
@@ -21,8 +29,11 @@ package fido
 import "C"
 
 import (
+	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"unsafe"
 )
@@ -38,6 +49,9 @@ const (
 	outputLen = 32
 
 	clientDataHashLen = 32
+
+	// maxDevices is how many connected authenticators are considered.
+	maxDevices = 8
 )
 
 // userHandle is a fixed, non-secret user id. It is arbitrary for a
@@ -58,36 +72,36 @@ func fidoErr(prefix string, code C.int) error {
 	return fmt.Errorf("%s: %s", prefix, C.GoString(C.fido_strerr(code)))
 }
 
-// firstDevicePath returns the path of the first connected authenticator.
-func firstDevicePath() (string, error) {
-	const max = 8
-	devlist := C.fido_dev_info_new(max)
+// devicePaths returns the paths of all connected authenticators.
+func devicePaths() ([]string, error) {
+	ensureInit()
+	devlist := C.fido_dev_info_new(maxDevices)
 	if devlist == nil {
-		return "", errors.New("fido: fido_dev_info_new failed")
+		return nil, errors.New("fido: fido_dev_info_new failed")
 	}
-	defer C.fido_dev_info_free(&devlist, max)
+	defer C.fido_dev_info_free(&devlist, maxDevices)
 
 	var found C.size_t
-	if code := C.fido_dev_info_manifest(devlist, max, &found); code != C.FIDO_OK {
-		return "", fidoErr("fido: enumerate", code)
+	if code := C.fido_dev_info_manifest(devlist, maxDevices, &found); code != C.FIDO_OK {
+		return nil, fidoErr("fido: enumerate", code)
 	}
-	if found == 0 {
-		return "", ErrNoDevice
+	var paths []string
+	for i := C.size_t(0); i < found; i++ {
+		di := C.fido_dev_info_ptr(devlist, i)
+		if di == nil {
+			continue
+		}
+		paths = append(paths, C.GoString(C.fido_dev_info_path(di)))
 	}
-	di := C.fido_dev_info_ptr(devlist, 0)
-	if di == nil {
-		return "", ErrNoDevice
+	if len(paths) == 0 {
+		return nil, ErrNoDevice
 	}
-	return C.GoString(C.fido_dev_info_path(di)), nil
+	return paths, nil
 }
 
-// openDevice opens the first authenticator and returns it with a close func.
-func openDevice() (*C.fido_dev_t, func(), error) {
+// openDevice opens the authenticator at path and returns it with a close func.
+func openDevice(path string) (*C.fido_dev_t, func(), error) {
 	ensureInit()
-	path, err := firstDevicePath()
-	if err != nil {
-		return nil, nil, err
-	}
 	dev := C.fido_dev_new()
 	if dev == nil {
 		return nil, nil, errors.New("fido: fido_dev_new failed")
@@ -106,18 +120,173 @@ func openDevice() (*C.fido_dev_t, func(), error) {
 	return dev, closeFn, nil
 }
 
+// maxCredList is how many credentials the authenticator accepts in one allow
+// or exclude list, or 0 if it doesn't say.
+func maxCredList(dev *C.fido_dev_t) int {
+	ci := C.fido_cbor_info_new()
+	if ci == nil {
+		return 0
+	}
+	defer C.fido_cbor_info_free(&ci)
+	if C.fido_dev_get_cbor_info(dev, ci) != C.FIDO_OK {
+		return 0
+	}
+	n := C.fido_cbor_info_maxcredcntlst(ci)
+	if n > 1<<16 {
+		return 1 << 16
+	}
+	return int(n)
+}
+
+// withC copies b into C memory for the duration of f. libfido2's setters copy
+// what they are given, so the buffer is freed as soon as f returns.
+func withC(b []byte, f func(p *C.uchar, n C.size_t) C.int) C.int {
+	p := C.CBytes(b)
+	defer C.free(p)
+	return f((*C.uchar)(p), C.size_t(len(b)))
+}
+
+// newAssert builds an assertion request for this tool's relying party,
+// allowing the given credentials. With up false it asks for no user presence
+// (a silent check); a non-nil salt requests the hmac-secret extension.
+func newAssert(creds [][]byte, clientDataHash []byte, up bool, salt []byte) (*C.fido_assert_t, func(), error) {
+	assert := C.fido_assert_new()
+	if assert == nil {
+		return nil, nil, errors.New("fido: fido_assert_new failed")
+	}
+	free := func() { C.fido_assert_free(&assert) }
+	fail := func(err error) (*C.fido_assert_t, func(), error) {
+		free()
+		return nil, nil, err
+	}
+
+	if code := withC(clientDataHash, func(p *C.uchar, n C.size_t) C.int {
+		return C.fido_assert_set_clientdata_hash(assert, p, n)
+	}); code != C.FIDO_OK {
+		return fail(fidoErr("fido: set clientdata hash", code))
+	}
+	cRPID := C.CString(RelyingPartyID)
+	defer C.free(unsafe.Pointer(cRPID))
+	if code := C.fido_assert_set_rp(assert, cRPID); code != C.FIDO_OK {
+		return fail(fidoErr("fido: set rp", code))
+	}
+	for _, cred := range creds {
+		if code := withC(cred, func(p *C.uchar, n C.size_t) C.int {
+			return C.fido_assert_allow_cred(assert, p, n)
+		}); code != C.FIDO_OK {
+			return fail(fidoErr("fido: allow cred", code))
+		}
+	}
+	if salt != nil {
+		if code := C.fido_assert_set_extensions(assert, C.FIDO_EXT_HMAC_SECRET); code != C.FIDO_OK {
+			return fail(fidoErr("fido: set extensions", code))
+		}
+		if code := withC(salt, func(p *C.uchar, n C.size_t) C.int {
+			return C.fido_assert_set_hmac_salt(assert, p, n)
+		}); code != C.FIDO_OK {
+			return fail(fidoErr("fido: set hmac salt", code))
+		}
+	}
+	opt := C.fido_opt_t(C.FIDO_OPT_FALSE)
+	if up {
+		opt = C.FIDO_OPT_TRUE
+	}
+	if code := C.fido_assert_set_up(assert, opt); code != C.FIDO_OK {
+		return fail(fidoErr("fido: set up", code))
+	}
+	return assert, free, nil
+}
+
+// randCDH returns a random client data hash for a silent check.
+func randCDH() ([]byte, error) {
+	b := make([]byte, clientDataHashLen)
+	_, err := io.ReadFull(rand.Reader, b)
+	return b, err
+}
+
+// probeDevice silently checks which of creds the authenticator at path holds.
+// Each credential is checked on its own, since authenticators cap how many
+// credentials one request may list. No touch is needed and no secret is
+// produced.
+func probeDevice(path string, creds [][]byte) devState {
+	st := devState{path: path, match: -1}
+	if len(creds) == 0 {
+		return st
+	}
+	dev, closeDev, err := openDevice(path)
+	if err != nil {
+		st.err = err
+		return st
+	}
+	defer closeDev()
+	cdh, err := randCDH()
+	if err != nil {
+		st.err = err
+		return st
+	}
+	for i, cred := range creds {
+		assert, free, err := newAssert([][]byte{cred}, cdh, false, nil)
+		if err != nil {
+			st.err = err
+			return st
+		}
+		code := C.fido_dev_get_assert(dev, assert, nil)
+		free()
+		switch code {
+		case C.FIDO_OK:
+			st.match = i
+			return st
+		case C.FIDO_ERR_NO_CREDENTIALS:
+			continue
+		default:
+			st.err = fidoErr("fido: silent check", code)
+			return st
+		}
+	}
+	return st
+}
+
+// probeAll silently checks every connected authenticator for creds.
+func probeAll(creds [][]byte) ([]devState, error) {
+	paths, err := devicePaths()
+	if err != nil {
+		return nil, err
+	}
+	states := make([]devState, len(paths))
+	for i, p := range paths {
+		states[i] = probeDevice(p, creds)
+	}
+	return states, nil
+}
+
 // Enroll creates a non-resident hmac-secret credential and returns its id.
 // Requires a physical touch. clientDataHash is a caller-supplied 32-byte value
 // (its content is irrelevant here; we do not verify attestation).
-func Enroll(clientDataHash []byte) ([]byte, error) {
+//
+// exclude lists the store's existing credentials: the credential is created on
+// the one connected authenticator that holds none of them (ErrNoNewDevice if
+// there is none, ErrSeveralNewDevices if that is ambiguous), and the list is
+// also handed to the authenticator, which refuses to enroll twice.
+func Enroll(clientDataHash []byte, exclude [][]byte) ([]byte, error) {
 	if len(clientDataHash) != clientDataHashLen {
 		return nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
 	}
-	dev, closeDev, err := openDevice()
+	states, err := probeAll(exclude)
+	if err != nil {
+		return nil, err
+	}
+	path, checked, err := pickEnrollDevice(states)
+	if err != nil {
+		return nil, err
+	}
+	dev, closeDev, err := openDevice(path)
 	if err != nil {
 		return nil, err
 	}
 	defer closeDev()
+	if exclude, err = excludeList(exclude, checked, maxCredList(dev)); err != nil {
+		return nil, err
+	}
 
 	cred := C.fido_cred_new()
 	if cred == nil {
@@ -128,10 +297,9 @@ func Enroll(clientDataHash []byte) ([]byte, error) {
 	if code := C.fido_cred_set_type(cred, C.COSE_ES256); code != C.FIDO_OK {
 		return nil, fidoErr("fido: set type", code)
 	}
-
-	cdh := C.CBytes(clientDataHash)
-	defer C.free(cdh)
-	if code := C.fido_cred_set_clientdata_hash(cred, (*C.uchar)(cdh), C.size_t(len(clientDataHash))); code != C.FIDO_OK {
+	if code := withC(clientDataHash, func(p *C.uchar, n C.size_t) C.int {
+		return C.fido_cred_set_clientdata_hash(cred, p, n)
+	}); code != C.FIDO_OK {
 		return nil, fidoErr("fido: set clientdata hash", code)
 	}
 
@@ -143,12 +311,20 @@ func Enroll(clientDataHash []byte) ([]byte, error) {
 		return nil, fidoErr("fido: set rp", code)
 	}
 
-	uid := C.CBytes(userHandle)
-	defer C.free(uid)
 	cUserName := C.CString(RelyingPartyID)
 	defer C.free(unsafe.Pointer(cUserName))
-	if code := C.fido_cred_set_user(cred, (*C.uchar)(uid), C.size_t(len(userHandle)), cUserName, cUserName, nil); code != C.FIDO_OK {
+	if code := withC(userHandle, func(p *C.uchar, n C.size_t) C.int {
+		return C.fido_cred_set_user(cred, p, n, cUserName, cUserName, nil)
+	}); code != C.FIDO_OK {
 		return nil, fidoErr("fido: set user", code)
+	}
+
+	for _, ex := range exclude {
+		if code := withC(ex, func(p *C.uchar, n C.size_t) C.int {
+			return C.fido_cred_exclude(cred, p, n)
+		}); code != C.FIDO_OK {
+			return nil, fidoErr("fido: exclude cred", code)
+		}
 	}
 
 	if code := C.fido_cred_set_extensions(cred, C.FIDO_EXT_HMAC_SECRET); code != C.FIDO_OK {
@@ -163,7 +339,11 @@ func Enroll(clientDataHash []byte) ([]byte, error) {
 		return nil, fidoErr("fido: set uv", code)
 	}
 
-	if code := C.fido_dev_make_cred(dev, cred, nil); code != C.FIDO_OK {
+	switch code := C.fido_dev_make_cred(dev, cred, nil); code {
+	case C.FIDO_OK:
+	case C.FIDO_ERR_CREDENTIAL_EXCLUDED:
+		return nil, errors.New("fido: this YubiKey is already registered with the store")
+	default:
 		return nil, fidoErr("fido: make credential", code)
 	}
 
@@ -175,73 +355,112 @@ func Enroll(clientDataHash []byte) ([]byte, error) {
 	return C.GoBytes(unsafe.Pointer(idPtr), C.int(idLen)), nil
 }
 
-// HMACSecret returns the 32-byte hmac-secret output for credID and salt.
-// Requires a physical touch. Deterministic: same key + credID + salt always
-// yields the same output.
-func HMACSecret(credID, salt, clientDataHash []byte) ([]byte, error) {
+// Device is a connected YubiKey chosen by Find to answer for a store's
+// credentials.
+type Device struct {
+	path  string
+	creds [][]byte
+	// Match is the index in creds of the credential this key holds, or -1 when
+	// the key could not be checked silently; HMACSecret then offers all creds.
+	Match int
+}
+
+// Find silently (no touch) picks a connected YubiKey holding one of creds.
+// Returns ErrNoDevice when nothing is connected and ErrNotRegistered when no
+// connected key holds any of creds.
+func Find(creds [][]byte) (Device, error) {
+	if len(creds) == 0 {
+		return Device{}, errors.New("fido: no credentials to use")
+	}
+	for _, c := range creds {
+		if len(c) == 0 {
+			return Device{}, errors.New("fido: empty credential id")
+		}
+	}
+	states, err := probeAll(creds)
+	if err != nil {
+		return Device{}, err
+	}
+	path, match, err := pickAssertDevice(states)
+	if err != nil {
+		return Device{}, err
+	}
+	return Device{path: path, creds: creds, Match: match}, nil
+}
+
+// HMACSecret returns the 32-byte hmac-secret output for salt from this key,
+// along with the index (into the creds given to Find) of the credential that
+// answered. Requires a physical touch. Deterministic: same key + credID + salt
+// always yields the same output.
+func (d Device) HMACSecret(salt, clientDataHash []byte) (int, []byte, error) {
 	if len(salt) != SaltLen {
-		return nil, fmt.Errorf("fido: salt must be %d bytes", SaltLen)
+		return -1, nil, fmt.Errorf("fido: salt must be %d bytes", SaltLen)
 	}
 	if len(clientDataHash) != clientDataHashLen {
-		return nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
+		return -1, nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
 	}
-	if len(credID) == 0 {
-		return nil, errors.New("fido: empty credential id")
+	creds, match := d.creds, d.Match
+	allow := creds
+	if match >= 0 {
+		allow = creds[match : match+1]
 	}
 
-	dev, closeDev, err := openDevice()
+	dev, closeDev, err := openDevice(d.path)
 	if err != nil {
-		return nil, err
+		return -1, nil, err
 	}
 	defer closeDev()
-
-	assert := C.fido_assert_new()
-	if assert == nil {
-		return nil, errors.New("fido: fido_assert_new failed")
-	}
-	defer C.fido_assert_free(&assert)
-
-	cdh := C.CBytes(clientDataHash)
-	defer C.free(cdh)
-	if code := C.fido_assert_set_clientdata_hash(assert, (*C.uchar)(cdh), C.size_t(len(clientDataHash))); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set clientdata hash", code)
-	}
-
-	cRPID := C.CString(RelyingPartyID)
-	defer C.free(unsafe.Pointer(cRPID))
-	if code := C.fido_assert_set_rp(assert, cRPID); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set rp", code)
-	}
-
-	cCred := C.CBytes(credID)
-	defer C.free(cCred)
-	if code := C.fido_assert_allow_cred(assert, (*C.uchar)(cCred), C.size_t(len(credID))); code != C.FIDO_OK {
-		return nil, fidoErr("fido: allow cred", code)
-	}
-
-	if code := C.fido_assert_set_extensions(assert, C.FIDO_EXT_HMAC_SECRET); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set extensions", code)
-	}
-
-	cSalt := C.CBytes(salt)
-	defer C.free(cSalt)
-	if code := C.fido_assert_set_hmac_salt(assert, (*C.uchar)(cSalt), C.size_t(len(salt))); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set hmac salt", code)
+	if limit := maxCredList(dev); limit > 0 && len(allow) > limit {
+		return -1, nil, fmt.Errorf("fido: this security key can't be checked without a touch and accepts only %d of the store's %d credentials at once", limit, len(allow))
 	}
 
 	// Require user presence (touch).
-	if code := C.fido_assert_set_up(assert, C.FIDO_OPT_TRUE); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set up", code)
+	assert, free, err := newAssert(allow, clientDataHash, true, salt)
+	if err != nil {
+		return -1, nil, err
+	}
+	defer free()
+
+	switch code := C.fido_dev_get_assert(dev, assert, nil); code {
+	case C.FIDO_OK:
+	case C.FIDO_ERR_NO_CREDENTIALS:
+		return -1, nil, ErrNotRegistered
+	default:
+		return -1, nil, fidoErr("fido: get assertion", code)
 	}
 
-	if code := C.fido_dev_get_assert(dev, assert, nil); code != C.FIDO_OK {
-		return nil, fidoErr("fido: get assertion", code)
+	if match < 0 {
+		match = assertedCred(assert, creds)
+		if match < 0 {
+			return -1, nil, errors.New("fido: authenticator answered with an unknown credential")
+		}
 	}
 
 	outPtr := C.fido_assert_hmac_secret_ptr(assert, 0)
 	outLen := C.fido_assert_hmac_secret_len(assert, 0)
 	if outPtr == nil || outLen != outputLen {
-		return nil, fmt.Errorf("fido: unexpected hmac-secret output length %d", int(outLen))
+		return -1, nil, fmt.Errorf("fido: unexpected hmac-secret output length %d", int(outLen))
 	}
-	return C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
+	return match, C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen)), nil
+}
+
+// assertedCred returns the index in creds of the credential an assertion
+// used, or -1. An authenticator may leave the credential out of its answer when
+// only one was allowed.
+func assertedCred(assert *C.fido_assert_t, creds [][]byte) int {
+	idPtr := C.fido_assert_id_ptr(assert, 0)
+	idLen := C.fido_assert_id_len(assert, 0)
+	if idPtr == nil || idLen == 0 {
+		if len(creds) == 1 {
+			return 0
+		}
+		return -1
+	}
+	id := C.GoBytes(unsafe.Pointer(idPtr), C.int(idLen))
+	for i, c := range creds {
+		if bytes.Equal(c, id) {
+			return i
+		}
+	}
+	return -1
 }

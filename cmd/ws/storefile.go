@@ -124,23 +124,88 @@ func commitStore(path string, expected, data []byte) error {
 	return writeFileAtomic(path, data, 0o600)
 }
 
-// touchHMAC performs the YubiKey touch for f's credential and returns the
-// hmac-secret output. The caller owns (and must Zero) it.
-func touchHMAC(h store.Header) ([]byte, error) {
+// touched is the result of one YubiKey touch: which of the offered slots
+// answered, and its hmac-secret output.
+type touched struct {
+	slot    int
+	hmacOut []byte
+}
+
+// touchAny asks for a touch on whichever connected YubiKey is registered with
+// h, retrying while none is plugged in. The caller owns (and must Zero) the
+// returned hmacOut.
+func touchAny(h store.Header) (touched, error) {
+	return touchSlots(h, nil, promptReconnectKey)
+}
+
+// touchSlot asks for a touch on the YubiKey in slot i of h, retrying while it
+// isn't plugged in. The caller owns (and must Zero) the returned hmacOut.
+func touchSlot(h store.Header, i int) (touched, error) {
+	label := h.Slots[i].Label
+	return touchSlots(h, []int{i}, func(err error) bool {
+		if errors.Is(err, fido.ErrNotRegistered) {
+			return promptRetry(fmt.Sprintf("YubiKey %q isn't plugged in. Plug it in", label))
+		}
+		return promptReconnectKey(err)
+	})
+}
+
+// touchSlots asks for a touch on a connected YubiKey holding one of the given
+// slots of h (all slots when slots is nil). The key is found silently first, so
+// the prompt can name it; reconnect handles a missing key (see touchWithRetry).
+func touchSlots(h store.Header, slots []int, reconnect func(error) bool) (touched, error) {
+	if slots == nil {
+		for i := range h.Slots {
+			slots = append(slots, i)
+		}
+	}
+	creds := make([][]byte, len(slots))
+	for i, s := range slots {
+		creds[i] = h.Slots[s].CredID
+	}
 	cdh, err := randCDH()
+	if err != nil {
+		return touched{}, err
+	}
+	return touchWithRetry(func() (touched, error) {
+		dev, err := fido.Find(creds)
+		if err != nil {
+			return touched{}, err
+		}
+		fmt.Fprintln(os.Stderr, touchPrompt(h, slots, dev.Match))
+		i, out, err := dev.HMACSecret(h.HMACSalt, cdh)
+		if err != nil {
+			return touched{}, err
+		}
+		return touched{slot: slots[i], hmacOut: out}, nil
+	}, reconnect)
+}
+
+// touchPrompt names the key to touch when the store has more than one and the
+// silent check identified it (match indexes slots).
+func touchPrompt(h store.Header, slots []int, match int) string {
+	if len(h.Slots) > 1 && match >= 0 {
+		return fmt.Sprintf("Touch YubiKey %q…", h.Slots[slots[match]].Label)
+	}
+	return "Touch your YubiKey…"
+}
+
+// touchKey performs a touch on any registered YubiKey and returns the store's
+// hardware key unwrapped through that key's slot. The caller owns (and must
+// Zero) it.
+func touchKey(h store.Header) ([]byte, error) {
+	t, err := touchAny(h)
 	if err != nil {
 		return nil, err
 	}
-	fmt.Fprintln(os.Stderr, "Touch your YubiKey…")
-	return touchWithRetry(func() ([]byte, error) {
-		return fido.HMACSecret(h.CredID, h.HMACSalt, cdh)
-	}, promptReconnectKey)
+	defer store.Zero(t.hmacOut)
+	return store.UnwrapHardwareKey(h, t.slot, t.hmacOut)
 }
 
-// openStore folds hmacOut into passKey and decrypts f. The caller owns (and must
-// Zero) the returned key.
-func openStore(passKey, hmacOut []byte, f *storeFile) (*store.Store, []byte, error) {
-	key, err := store.CombineKey(passKey, hmacOut)
+// openStore folds the hardware key into passKey and decrypts f. The caller owns
+// (and must Zero) the returned key.
+func openStore(passKey, hk []byte, f *storeFile) (*store.Store, []byte, error) {
+	key, err := store.CombineKey(passKey, hk)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -152,10 +217,10 @@ func openStore(passKey, hmacOut []byte, f *storeFile) (*store.Store, []byte, err
 	return st, key, nil
 }
 
-// checkStore folds hmacOut into passKey and confirms the result opens f, without
-// decoding the secrets. Use it to validate the factors up front.
-func checkStore(passKey, hmacOut []byte, f *storeFile) error {
-	key, err := store.CombineKey(passKey, hmacOut)
+// checkStore folds the hardware key into passKey and confirms the result opens
+// f, without decoding the secrets. Use it to validate the factors up front.
+func checkStore(passKey, hk []byte, f *storeFile) error {
+	key, err := store.CombineKey(passKey, hk)
 	if err != nil {
 		return err
 	}
@@ -166,13 +231,70 @@ func checkStore(passKey, hmacOut []byte, f *storeFile) error {
 // touchDeriveDecrypt performs the YubiKey touch, folds the result into the given
 // passKey, and decrypts. The caller owns (and must Zero) the returned key.
 func touchDeriveDecrypt(passKey []byte, f *storeFile) (*store.Store, []byte, error) {
-	hmacOut, err := touchHMAC(f.h)
+	hk, err := touchKey(f.h)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer store.Zero(hmacOut)
-	return openStore(passKey, hmacOut, f)
+	defer store.Zero(hk)
+	return openStore(passKey, hk, f)
 }
+
+// unlocked holds both factors for a store, validated against it: what the
+// commands that change the passphrase or the keys work from.
+type unlocked struct {
+	f       *storeFile
+	passKey []byte
+	hk      []byte
+	// touch is the key that was touched to unlock; its hmac output is reused
+	// when a re-key needs a touch on that same key.
+	touch touched
+}
+
+func (u *unlocked) zero() {
+	store.Zero(u.passKey)
+	store.Zero(u.hk)
+	store.Zero(u.touch.hmacOut)
+}
+
+// unlockFactors reads the store, warns if it needs a re-key, prompts for the
+// passphrase and performs a touch, and checks the two open the store. The
+// caller must zero() the result. Ordinary commands use unlock instead.
+func unlockFactors(prompt string) (*unlocked, error) {
+	f, err := readStore()
+	if err != nil {
+		return nil, err
+	}
+	warnRekeyNeeded(f.h)
+	pass, err := readSecret(prompt)
+	if err != nil {
+		return nil, err
+	}
+	u := &unlocked{f: f, passKey: store.DerivePassKey(pass, f.h)}
+	store.Zero(pass)
+	if u.touch, err = touchAny(f.h); err != nil {
+		u.zero()
+		return nil, err
+	}
+	if u.hk, err = store.UnwrapHardwareKey(f.h, u.touch.slot, u.touch.hmacOut); err != nil {
+		u.zero()
+		return nil, err
+	}
+	if err := checkStore(u.passKey, u.hk, f); err != nil {
+		u.zero()
+		return nil, err
+	}
+	return u, nil
+}
+
+// warnRekeyNeeded reminds the user, on stderr, that a key was removed without a
+// re-key.
+func warnRekeyNeeded(h store.Header) {
+	if h.RekeyNeeded {
+		fmt.Fprintln(os.Stderr, rekeyNeededWarning)
+	}
+}
+
+const rekeyNeededWarning = "warning: a YubiKey was removed from this store without a re-key; with the passphrase and an old copy of the store file it could still open it. Run `ws key rekey` with all registered keys plugged in."
 
 // unlock reads the store, prompts for the passphrase, performs the YubiKey
 // touch, and returns the decrypted store plus the file it came from (to save
@@ -182,6 +304,7 @@ func unlock() (st *store.Store, key []byte, f *storeFile, err error) {
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	warnRekeyNeeded(f.h)
 	pass, err := readSecret("Passphrase: ")
 	if err != nil {
 		return nil, nil, nil, err
@@ -264,12 +387,12 @@ func (sk sessionKey) verify(f *storeFile) error {
 	if err := sk.check(f.h); err != nil {
 		return err
 	}
-	hmacOut, err := touchHMAC(f.h)
+	hk, err := touchKey(f.h)
 	if err != nil {
 		return err
 	}
-	defer store.Zero(hmacOut)
-	return checkStore(sk.passKey, hmacOut, f)
+	defer store.Zero(hk)
+	return checkStore(sk.passKey, hk, f)
 }
 
 // open touches and decrypts f with the cached passphrase key.

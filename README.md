@@ -12,21 +12,29 @@ useless without the physical key present and pressed.
 ## How it works
 
 ```
-passKey   = Argon2id(passphrase, salt)                 # what you know
-hmacOut   = YubiKey hmac-secret(credID, hmacSalt)      # what you have (touch)
-masterKey = HKDF-SHA256(ikm = hmacOut, salt = passKey) # both required
-ciphertext = XChaCha20-Poly1305(masterKey, secrets-json)
+passKey     = Argon2id(passphrase, salt)                   # what you know
+hmacOut     = YubiKey hmac-secret(slot.credID, hmacSalt)   # what you have (touch)
+kek         = HKDF-SHA256(ikm = hmacOut)
+hardwareKey = XChaCha20-Poly1305-Open(kek, slot.wrapped)   # random, shared by all keys
+masterKey   = HKDF-SHA256(ikm = hardwareKey, salt = passKey) # both required
+ciphertext  = XChaCha20-Poly1305(masterKey, secrets-json)
 ```
 
-The store is a single encrypted file. Its header (Argon2 params, salt,
-credential id, hmac salt, nonce) is authenticated as AEAD additional data, so it
-can't be altered without failing decryption. The header carries a `version` byte
-so a future hardware-only or multi-recipient format can be added without
-migrating existing stores.
+Several YubiKeys can be registered with one store (a main key and spares). The
+store has one random **hardware key**; each registered YubiKey has a slot in the
+header holding that hardware key wrapped (encrypted) under the YubiKey's own
+hmac-secret output. A touch on any registered key unwraps it, and the passphrase
+is still needed on top. See [Several YubiKeys](#several-yubikeys).
 
-The FIDO2 credential is **non-resident**: the key stores nothing, using zero
-on-key slots and leaving your passkey list untouched. The credential id (not
-secret) lives in the store header.
+The store is a single encrypted file. Its header (Argon2 params, salt, hmac salt,
+the key slots, nonce) is authenticated as AEAD additional data, so it can't be
+altered without failing decryption. The header carries a `version` byte for
+format changes; the current format is version 2 (older stores are upgraded with
+`ws migrate`).
+
+The FIDO2 credentials are **non-resident**: the keys store nothing, using zero
+on-key slots and leaving your passkey lists untouched. The credential ids (not
+secret) live in the store header.
 
 ## Threat model
 
@@ -45,8 +53,13 @@ committed `.secrets` manifests already show.
 ## Usage
 
 ```sh
-ws init                 # create the store (passphrase + 2 touches)
+ws init [LABEL]         # create the store (passphrase + 2 touches; label default: primary)
 ws rotate               # change the passphrase (old passphrase + 1 touch)
+ws key list             # list registered YubiKeys (no touch)
+ws key add LABEL        # register another YubiKey
+ws key rm LABEL         # unregister a YubiKey (asks whether to re-key too)
+ws key rekey            # new hardware key, one touch per registered YubiKey
+ws migrate [LABEL]      # upgrade a version 1 store to the current format
 ws set  AWS_SECRET      # store a secret in the current project scope
 ws -g set GITHUB_TOKEN  # store a global secret
 ws list                 # list current scope + global names (no touch; alias: ls)
@@ -257,20 +270,73 @@ Re-encrypting…
 Passphrase changed. Any open `ws session` must be restarted.
 ```
 
-It takes the current passphrase and a single touch. The store gets a fresh
-Argon2id salt (and the current default Argon2id cost, so older stores pick up
-stronger settings) and is re-encrypted under the new master key. The YubiKey
-side is left alone: the same credential and hmac salt keep working, so no second
-touch is needed and nothing changes on the key. Rotation only proceeds once that
-touch and the current passphrase have opened the existing store, and the new
-file is checked to open with the new passphrase before it replaces the old one.
-Choosing the same passphrase again is refused.
+It takes the current passphrase and a single touch on any registered YubiKey.
+The store gets a fresh Argon2id salt (and the current default Argon2id cost, so
+older stores pick up stronger settings) and is re-encrypted under the new master
+key. The YubiKey side is left alone: the hardware key and every key slot stay
+as they are, so no second touch is needed and nothing changes on any key.
+Rotation only proceeds once that touch and the current passphrase have opened
+the existing store, and the new file is checked to open with the new passphrase
+before it replaces the old one. Choosing the same passphrase again is refused.
 
 Only the live store changes. Copies of the old file — Time Machine, other
-backups — still open with the old passphrase plus your YubiKey.
+backups — still open with the old passphrase plus a YubiKey registered at the
+time.
 
 A `ws session` started before a rotation still holds the old passphrase key; its
 next change fails with a message telling you to start a new session.
+
+### Several YubiKeys
+
+Register a spare so a lost or broken YubiKey doesn't lock you out, or to move
+to a new key. Both keys can stay plugged in throughout:
+
+```
+$ ws key add backup
+Passphrase: ********************
+Touch YubiKey "primary"…
+Registering the new YubiKey — touch it (1/2)…
+Deriving its key — touch the new YubiKey again (2/2)…
+Registered YubiKey "backup". Any registered key, with your passphrase, now unlocks the store.
+```
+
+Before each touch, `ws` checks silently (no touch, no blinking) which plugged-in
+key holds a credential for the store, so with several keys plugged in it tells
+you which one to touch. When enrolling, it picks the one plugged-in key that
+isn't registered yet; if there is none, or more than one, it asks you to plug in
+or unplug a key and tries again. A security key that doesn't support the silent
+check is used only when it's the sole candidate; if it turns out to be
+registered already, it refuses at the touch and nothing changes.
+
+A store holds up to 8 keys (the most a YubiKey accepts in one request).
+`ws key list` shows the registered labels without a passphrase or touch.
+
+To retire a key, `ws key rm LABEL`. It drops the key's slot and then asks
+whether to **re-key** as well (or pass `--rekey` / `--no-rekey`):
+
+- Re-key (needs a touch on every remaining key, now): the store gets a new
+  random hardware key, wrapped for each remaining YubiKey. The removed key can't
+  open the store from then on, even together with your passphrase and an old
+  copy of the file (that old copy itself still opens, with the secrets it held
+  back then).
+- No re-key (use this when the remaining keys aren't all at hand): the removed
+  key can no longer unlock the store file as it is now. But the hardware key is
+  unchanged, so the removed key, plus your passphrase, plus an old copy of the
+  file, would still reveal it. The store is marked as needing a re-key: every
+  command that asks for your passphrase reminds you, and `ws key list` shows
+  it, until you run `ws key rekey` with all registered keys plugged in.
+
+Removing the last registered key is refused. Every key operation opens the
+store first and checks the new file opens before it replaces the old one.
+
+### Upgrading an old store
+
+Stores created before multi-key support use format version 1 (one YubiKey,
+no slots). Every command refuses them with a pointer to `ws migrate`, which
+upgrades the store in place with your passphrase and one touch. Your
+passphrase and YubiKey stay the same; the key is registered as `primary` (or
+the label you give). The old file is kept next to the store, with `.v1.bak`
+added to its name; delete it once you've checked the upgraded store works.
 
 ### Concurrent commands
 

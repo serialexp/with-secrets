@@ -5,35 +5,67 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
-	"reflect"
+	"slices"
 	"testing"
 )
 
-// testHeader builds a header with random salts and a fake credential id, and a
-// fake hmac-secret output standing in for the YubiKey (so tests need no
-// hardware). Returns the header and the derived key for the given passphrase.
+// fakeKey stands in for a YubiKey: a random credential id and the hmac-secret
+// output it would produce for the store's hmac salt, so tests need no hardware.
+type fakeKey struct {
+	label   string
+	cred    []byte
+	hmacOut []byte
+}
+
+func randBytes(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := io.ReadFull(rand.Reader, b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func newFakeKey(t *testing.T, label string) fakeKey {
+	t.Helper()
+	return fakeKey{label: label, cred: randBytes(t, 64), hmacOut: randBytes(t, 32)}
+}
+
+// testParams are cheap Argon2id params that keep the tests fast.
+var testParams = Params{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+// newTestHeader builds a header with random salts and one slot per fake key,
+// all wrapping the same fresh hardware key, which it returns.
+func newTestHeader(t *testing.T, params Params, keys ...fakeKey) (Header, []byte) {
+	t.Helper()
+	h, err := NewHeader(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk, err := NewHardwareKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range keys {
+		if err := h.AddSlot(k.label, k.cred, k.hmacOut, hk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h, hk
+}
+
+// testHeader builds a one-key header and returns it with the master key for the
+// given passphrase and the hardware key.
 func testHeader(t *testing.T, passphrase string) (Header, []byte, []byte) {
 	t.Helper()
-	// Cheap Argon2 params keep the test fast.
-	params := Params{Time: 1, Memory: 8 * 1024, Threads: 1}
-	credID := make([]byte, 64)
-	if _, err := io.ReadFull(rand.Reader, credID); err != nil {
-		t.Fatal(err)
-	}
-	h, err := NewHeader(params, credID)
+	h, hk := newTestHeader(t, testParams, newFakeKey(t, "primary"))
+	key, err := DeriveKey([]byte(passphrase), hk, h)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hmacOut := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, hmacOut); err != nil {
-		t.Fatal(err)
-	}
-	key, err := DeriveKey([]byte(passphrase), hmacOut, h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h, key, hmacOut
+	return h, key, hk
 }
 
 func sampleStore() *Store {
@@ -221,11 +253,14 @@ func TestHeaderRoundTripPreservesFields(t *testing.T) {
 	if !bytes.Equal(h2.Salt, h.Salt) {
 		t.Error("salt not preserved")
 	}
-	if !bytes.Equal(h2.CredID, h.CredID) {
-		t.Error("credID not preserved")
+	if !sameSlots(h2.Slots, h.Slots) {
+		t.Error("slots not preserved")
 	}
 	if !bytes.Equal(h2.HMACSalt, h.HMACSalt) {
 		t.Error("hmacSalt not preserved")
+	}
+	if h2.RekeyNeeded {
+		t.Error("a fresh store must not be flagged re-key needed")
 	}
 	if bytes.Equal(h2.Nonce, make([]byte, nonceLen)) {
 		t.Error("nonce should be non-zero after Encrypt")
@@ -304,7 +339,7 @@ func TestTamperIndexFails(t *testing.T) {
 }
 
 func TestWrongPassphraseFails(t *testing.T) {
-	h, key, hmacOut := testHeader(t, "right")
+	h, key, hk := testHeader(t, "right")
 	data, err := Encrypt(key, h, sampleStore())
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +348,7 @@ func TestWrongPassphraseFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongKey, err := DeriveKey([]byte("wrong"), hmacOut, h2)
+	wrongKey, err := DeriveKey([]byte("wrong"), hk, h2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +357,7 @@ func TestWrongPassphraseFails(t *testing.T) {
 	}
 }
 
-func TestWrongHMACFails(t *testing.T) {
+func TestWrongHardwareKeyFails(t *testing.T) {
 	h, key, _ := testHeader(t, "pw")
 	data, err := Encrypt(key, h, sampleStore())
 	if err != nil {
@@ -332,32 +367,31 @@ func TestWrongHMACFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherHMAC := make([]byte, 32)
-	otherHMAC[0] = 1
-	wrongKey, err := DeriveKey([]byte("pw"), otherHMAC, h2)
+	otherHK := make([]byte, 32)
+	otherHK[0] = 1
+	wrongKey, err := DeriveKey([]byte("pw"), otherHK, h2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Decrypt(wrongKey, h2, ct, aad); err == nil {
-		t.Fatal("expected decryption to fail with wrong hmac-secret output")
+		t.Fatal("expected decryption to fail with the wrong hardware key")
 	}
 }
 
 func TestDeriveKeySplitMatches(t *testing.T) {
-	params := Params{Time: 1, Memory: 8 * 1024, Threads: 1}
-	h, err := NewHeader(params, []byte("cred"))
+	h, err := NewHeader(testParams)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hmacOut := make([]byte, 32)
-	hmacOut[3] = 9
+	hk := make([]byte, 32)
+	hk[3] = 9
 
-	whole, err := DeriveKey([]byte("pw"), hmacOut, h)
+	whole, err := DeriveKey([]byte("pw"), hk, h)
 	if err != nil {
 		t.Fatal(err)
 	}
 	passKey := DerivePassKey([]byte("pw"), h)
-	split, err := CombineKey(passKey, hmacOut)
+	split, err := CombineKey(passKey, hk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,194 +413,6 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
-// rotateFixture seals a sample store (with a signing identity) under oldPass and
-// returns the envelope, the old passphrase key, the fake hmac-secret output
-// standing in for the touch, and the plaintext store for comparison.
-func rotateFixture(t *testing.T, oldPass string) (data, oldPassKey, hmacOut []byte, want *Store) {
-	t.Helper()
-	h, key, hmacOut := testHeader(t, oldPass)
-	want = sampleStore()
-	if _, err := want.EnsureIdentity(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := Encrypt(key, h, want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data, DerivePassKey([]byte(oldPass), h), hmacOut, want
-}
-
-// openWith parses an envelope and decrypts it with the given passphrase and
-// hmac-secret output.
-func openWith(t *testing.T, data []byte, pass string, hmacOut []byte) (*Store, error) {
-	t.Helper()
-	h, _, ct, aad, err := ParseHeader(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := DeriveKey([]byte(pass), hmacOut, h)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return Decrypt(key, h, ct, aad)
-}
-
-var rotateParams = Params{Time: 1, Memory: 8 * 1024, Threads: 1}
-
-func TestRotateNewPassphraseOpensWithSameContents(t *testing.T) {
-	data, oldPassKey, hmacOut, want := rotateFixture(t, "old passphrase")
-
-	rotated, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), rotateParams)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := openWith(t, rotated, "new passphrase", hmacOut)
-	if err != nil {
-		t.Fatalf("new passphrase should open the rotated store: %v", err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("contents changed across rotation:\n got  %+v\n want %+v", got, want)
-	}
-
-	_, oldIdx, _, _, err := ParseHeader(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, newIdx, _, _, err := ParseHeader(rotated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(oldIdx, newIdx) {
-		t.Errorf("name index changed: %+v -> %+v", oldIdx, newIdx)
-	}
-}
-
-func TestRotateOldPassphraseNoLongerOpens(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	rotated, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), rotateParams)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openWith(t, rotated, "old passphrase", hmacOut); !errors.Is(err, ErrDecrypt) {
-		t.Fatalf("old passphrase: got %v, want ErrDecrypt", err)
-	}
-}
-
-func TestRotateStillNeedsTheYubiKey(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	rotated, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), rotateParams)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := bytes.Clone(hmacOut)
-	other[0] ^= 0xFF
-	if _, err := openWith(t, rotated, "new passphrase", other); !errors.Is(err, ErrDecrypt) {
-		t.Fatalf("new passphrase with wrong hmac output: got %v, want ErrDecrypt", err)
-	}
-}
-
-// Rotate must prove the factors it was handed open the current envelope before
-// sealing a new one: a wrong (or zeroed) hmac output would otherwise produce a
-// store no YubiKey can ever open again.
-func TestRotateRefusesFactorsThatDoNotOpenTheOldStore(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-
-	wrongHMAC := make([]byte, len(hmacOut)) // e.g. zeroed by a refactor
-	if _, err := Rotate(data, oldPassKey, wrongHMAC, []byte("new passphrase"), rotateParams); !errors.Is(err, ErrDecrypt) {
-		t.Errorf("wrong hmac output: got %v, want ErrDecrypt", err)
-	}
-
-	wrongPassKey := bytes.Clone(oldPassKey)
-	wrongPassKey[0] ^= 0xFF
-	if _, err := Rotate(data, wrongPassKey, hmacOut, []byte("new passphrase"), rotateParams); !errors.Is(err, ErrDecrypt) {
-		t.Errorf("wrong passphrase key: got %v, want ErrDecrypt", err)
-	}
-}
-
-func TestRotateKeepsHardwareFactorAndRefreshesSalt(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	oh, _, _, _, err := ParseHeader(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	params := Params{Time: 2, Memory: 16 * 1024, Threads: 2}
-
-	rotated, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nh, _, _, _, err := ParseHeader(rotated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(nh.CredID, oh.CredID) {
-		t.Error("credential id changed; the same YubiKey credential must keep working")
-	}
-	if !bytes.Equal(nh.HMACSalt, oh.HMACSalt) {
-		t.Error("hmac salt changed; a password rotation must not change the touch")
-	}
-	if bytes.Equal(nh.Salt, oh.Salt) {
-		t.Error("Argon2id salt was reused; rotation must pick a fresh one")
-	}
-	if bytes.Equal(nh.Nonce, oh.Nonce) {
-		t.Error("nonce was reused")
-	}
-	if nh.Params != params {
-		t.Errorf("params = %+v, want %+v", nh.Params, params)
-	}
-}
-
-func TestRotateDoesNotMutateInput(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	orig := bytes.Clone(data)
-	if _, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), rotateParams); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(data, orig) {
-		t.Error("Rotate mutated the old envelope")
-	}
-}
-
-func TestRotateRejectsEmptyPassphrase(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	if _, err := Rotate(data, oldPassKey, hmacOut, nil, rotateParams); !errors.Is(err, ErrEmptyPassphrase) {
-		t.Fatalf("got %v, want ErrEmptyPassphrase", err)
-	}
-}
-
-func TestSamePassKDF(t *testing.T) {
-	data, oldPassKey, hmacOut, _ := rotateFixture(t, "old passphrase")
-	h, _, _, _, err := ParseHeader(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// A normal write only changes the nonce: the cached passKey still applies.
-	same := h
-	same.Nonce = make([]byte, len(h.Nonce))
-	if !SamePassKDF(h, same) {
-		t.Error("headers differing only by nonce should share a passphrase KDF")
-	}
-
-	rotated, err := Rotate(data, oldPassKey, hmacOut, []byte("new passphrase"), h.Params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rh, _, _, _, err := ParseHeader(rotated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if SamePassKDF(h, rh) {
-		t.Error("a rotated header must not share the old passphrase KDF")
-	}
-
-	stronger := h
-	stronger.Params.Time++
-	if SamePassKDF(h, stronger) {
-		t.Error("different Argon2id params must not count as the same KDF")
-	}
-}
-
 // Argon2id params come from the file and are used before the AEAD can reject a
 // tampered header, so ParseHeader must refuse values that would panic or
 // exhaust memory in argon2.IDKey.
@@ -583,10 +429,7 @@ func TestParseHeaderRejectsBadParams(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			h, err := NewHeader(c.params, []byte("cred"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			h, _ := newTestHeader(t, c.params, newFakeKey(t, "primary"))
 			data, err := Encrypt(bytes.Repeat([]byte{1}, 32), h, NewStore())
 			if err != nil {
 				t.Fatal(err)
@@ -598,11 +441,8 @@ func TestParseHeaderRejectsBadParams(t *testing.T) {
 	}
 
 	// The defaults, and the cheap params the tests use, stay valid.
-	for _, p := range []Params{DefaultParams(), rotateParams} {
-		h, err := NewHeader(p, []byte("cred"))
-		if err != nil {
-			t.Fatal(err)
-		}
+	for _, p := range []Params{DefaultParams(), testParams} {
+		h, _ := newTestHeader(t, p, newFakeKey(t, "primary"))
 		data, err := Encrypt(bytes.Repeat([]byte{1}, 32), h, NewStore())
 		if err != nil {
 			t.Fatal(err)
@@ -614,7 +454,7 @@ func TestParseHeaderRejectsBadParams(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	h, key, hmacOut := testHeader(t, "pw")
+	h, key, hk := testHeader(t, "pw")
 	data, err := Encrypt(key, h, sampleStore())
 	if err != nil {
 		t.Fatal(err)
@@ -626,11 +466,304 @@ func TestCheck(t *testing.T) {
 	if err := Check(key, ph, ct, aad); err != nil {
 		t.Errorf("right key: %v", err)
 	}
-	wrong, err := DeriveKey([]byte("not pw"), hmacOut, ph)
+	wrong, err := DeriveKey([]byte("not pw"), hk, ph)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := Check(wrong, ph, ct, aad); !errors.Is(err, ErrDecrypt) {
 		t.Errorf("wrong key: got %v, want ErrDecrypt", err)
 	}
+}
+
+func TestValidLabel(t *testing.T) {
+	cases := map[string]bool{
+		"primary":                           true,
+		"yubikey-5c.backup_2":               true,
+		"A":                                 true,
+		"":                                  false,
+		"has space":                         false,
+		"slash/no":                          false,
+		"ünicode":                           false,
+		"x23456789012345678901234567890123": false, // 33 chars
+		"x2345678901234567890123456789012":  true,  // 32 chars
+	}
+	for label, want := range cases {
+		if got := ValidLabel(label); got != want {
+			t.Errorf("ValidLabel(%q) = %v, want %v", label, got, want)
+		}
+	}
+}
+
+func TestEverySlotUnwrapsTheSameHardwareKey(t *testing.T) {
+	a, b := newFakeKey(t, "a"), newFakeKey(t, "b")
+	h, hk := newTestHeader(t, testParams, a, b)
+	key, err := DeriveKey([]byte("pw"), hk, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := Encrypt(key, h, sampleStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, _, ct, aad, err := ParseHeader(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ph.Labels(); !slices.Equal(got, []string{"a", "b"}) {
+		t.Fatalf("labels = %v", got)
+	}
+	for i, k := range []fakeKey{a, b} {
+		got, err := UnwrapHardwareKey(ph, i, k.hmacOut)
+		if err != nil {
+			t.Fatalf("slot %d: %v", i, err)
+		}
+		if !bytes.Equal(got, hk) {
+			t.Fatalf("slot %d unwrapped a different hardware key", i)
+		}
+		// Each key's touch, plus the passphrase, opens the store.
+		k2, err := DeriveKey([]byte("pw"), got, ph)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Check(k2, ph, ct, aad); err != nil {
+			t.Fatalf("slot %d: %v", i, err)
+		}
+	}
+}
+
+func TestUnwrapNeedsTheRightTouch(t *testing.T) {
+	a, b := newFakeKey(t, "a"), newFakeKey(t, "b")
+	h, _ := newTestHeader(t, testParams, a, b)
+	// b's touch does not open a's slot.
+	if _, err := UnwrapHardwareKey(h, 0, b.hmacOut); !errors.Is(err, ErrDecrypt) {
+		t.Errorf("wrong key's touch: got %v, want ErrDecrypt", err)
+	}
+	if _, err := UnwrapHardwareKey(h, 2, a.hmacOut); !errors.Is(err, ErrBadSlots) {
+		t.Errorf("out of range slot: got %v, want ErrBadSlots", err)
+	}
+}
+
+// A slot's wrap is bound to its credential id: moving a wrap to another
+// credential makes it fail rather than silently unwrap.
+func TestSlotWrapIsBoundToCredential(t *testing.T) {
+	a := newFakeKey(t, "a")
+	h, _ := newTestHeader(t, testParams, a)
+	h.Slots[0].CredID = randBytes(t, 64)
+	if _, err := UnwrapHardwareKey(h, 0, a.hmacOut); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("got %v, want ErrDecrypt", err)
+	}
+}
+
+func TestAddSlotValidation(t *testing.T) {
+	a := newFakeKey(t, "a")
+	h, hk := newTestHeader(t, testParams, a)
+
+	if err := h.AddSlot("bad label", randBytes(t, 8), randBytes(t, 32), hk); !errors.Is(err, ErrBadLabel) {
+		t.Errorf("bad label: got %v", err)
+	}
+	if err := h.AddSlot("a", randBytes(t, 8), randBytes(t, 32), hk); !errors.Is(err, ErrDuplicateLabel) {
+		t.Errorf("duplicate label: got %v", err)
+	}
+	if err := h.AddSlot("b", a.cred, randBytes(t, 32), hk); !errors.Is(err, ErrDuplicateCred) {
+		t.Errorf("duplicate credential: got %v", err)
+	}
+	if err := h.AddSlot("b", nil, randBytes(t, 32), hk); !errors.Is(err, ErrBadSlots) {
+		t.Errorf("empty credential: got %v", err)
+	}
+	if err := h.AddSlot("b", randBytes(t, 8), randBytes(t, 32), hk[:16]); err == nil {
+		t.Error("short hardware key accepted")
+	}
+	for i := len(h.Slots); i < MaxSlots; i++ {
+		if err := h.AddSlot(fmt.Sprintf("k%d", i), randBytes(t, 8), randBytes(t, 32), hk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.AddSlot("one-too-many", randBytes(t, 8), randBytes(t, 32), hk); !errors.Is(err, ErrTooManySlots) {
+		t.Errorf("past MaxSlots: got %v", err)
+	}
+	if len(h.Slots) != MaxSlots {
+		t.Errorf("slots = %d, want %d", len(h.Slots), MaxSlots)
+	}
+}
+
+func TestEncryptRefusesAStoreWithNoKeys(t *testing.T) {
+	h, err := NewHeader(testParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Encrypt(bytes.Repeat([]byte{1}, 32), h, NewStore()); !errors.Is(err, ErrBadSlots) {
+		t.Fatalf("got %v, want ErrBadSlots", err)
+	}
+}
+
+func TestRekeyNeededFlagRoundTripsAndIsAuthenticated(t *testing.T) {
+	h, key, _ := testHeader(t, "pw")
+	h.RekeyNeeded = true
+	data, err := Encrypt(key, h, sampleStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, _, _, _, err := ParseHeader(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ph.RekeyNeeded {
+		t.Fatal("RekeyNeeded flag lost")
+	}
+
+	// Clearing the flag on disk without the master key must break decryption.
+	data[flagsOffset] &^= flagRekeyNeeded
+	ph, _, ct, aad, err := ParseHeader(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ph.RekeyNeeded {
+		t.Fatal("expected the tampered flag to read as cleared")
+	}
+	if err := Check(key, ph, ct, aad); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("tampered flag: got %v, want ErrDecrypt", err)
+	}
+}
+
+func TestTamperSlotFails(t *testing.T) {
+	h, key, _ := testHeader(t, "pw")
+	data, err := Encrypt(key, h, sampleStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rename the slot "primary" -> "Primary": still a valid label, so only the
+	// AEAD can catch it.
+	i := bytes.Index(data, []byte("primary"))
+	if i < 0 {
+		t.Fatal("label not found")
+	}
+	data[i] = 'P'
+	ph, _, ct, aad, err := ParseHeader(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(key, ph, ct, aad); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("got %v, want ErrDecrypt", err)
+	}
+}
+
+// Byte offsets into a version 2 header: magic(4) version(1) argon(9) salt(16).
+const (
+	flagsOffset     = 4 + 1 + 9 + saltLen
+	slotCountOffset = flagsOffset + 1 + hmacSaltLen
+)
+
+func TestParseHeaderRejectsBadFlagsAndSlots(t *testing.T) {
+	h, key, _ := testHeader(t, "pw")
+	good, err := Encrypt(key, h, sampleStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(f func(b []byte)) []byte {
+		b := bytes.Clone(good)
+		f(b)
+		return b
+	}
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{"unknown flag", mutate(func(b []byte) { b[flagsOffset] |= 0x80 })},
+		{"zero slots", mutate(func(b []byte) { b[slotCountOffset] = 0 })},
+		{"too many slots", mutate(func(b []byte) { b[slotCountOffset] = MaxSlots + 1 })},
+		{"bad label", mutate(func(b []byte) { b[slotCountOffset+2] = ' ' })},
+		{"truncated", good[:slotCountOffset+10]},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, _, _, _, err := ParseHeader(c.data); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+	if _, _, _, _, err := ParseHeader(good); err != nil {
+		t.Fatalf("unmodified envelope: %v", err)
+	}
+}
+
+func TestParseHeaderRejectsDuplicateSlots(t *testing.T) {
+	a := newFakeKey(t, "a")
+	h, hk := newTestHeader(t, testParams, a, newFakeKey(t, "b"))
+	h.Slots[1].CredID = bytes.Clone(a.cred) // bypasses AddSlot's check
+	key, err := DeriveKey([]byte("pw"), hk, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := Encrypt(key, h, NewStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := ParseHeader(data); !errors.Is(err, ErrBadSlots) {
+		t.Fatalf("got %v, want ErrBadSlots", err)
+	}
+}
+
+func TestSlotsRefuseUnusableHMAC(t *testing.T) {
+	h, hk := newTestHeader(t, testParams)
+	cases := map[string][]byte{
+		"empty":     nil,
+		"short":     randBytes(t, 16),
+		"long":      randBytes(t, 64),
+		"all zeros": make([]byte, 32),
+	}
+	for name, out := range cases {
+		t.Run(name, func(t *testing.T) {
+			hh := h.clone()
+			if err := hh.AddSlot("k", randBytes(t, 8), out, hk); !errors.Is(err, ErrBadHMAC) {
+				t.Errorf("AddSlot: got %v, want ErrBadHMAC", err)
+			}
+		})
+	}
+	good := randBytes(t, 32)
+	if err := h.AddSlot("k", randBytes(t, 8), good, hk); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UnwrapHardwareKey(h, 0, make([]byte, 32)); !errors.Is(err, ErrBadHMAC) {
+		t.Errorf("UnwrapHardwareKey: got %v, want ErrBadHMAC", err)
+	}
+}
+
+// FuzzParseHeader: ParseHeader reads untrusted bytes before any AEAD check, so
+// it must never panic, whatever the input.
+func FuzzParseHeader(f *testing.F) {
+	seed := fuzzSeed(f)
+	f.Add(seed)
+	f.Add(seed[:slotCountOffset+1])
+	f.Add([]byte("WSEC\x02"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		h, _, _, _, err := ParseHeader(data)
+		if err != nil {
+			return
+		}
+		if len(h.Slots) == 0 || len(h.Slots) > MaxSlots {
+			t.Fatalf("parsed %d slots", len(h.Slots))
+		}
+	})
+}
+
+// fuzzSeed is a valid two-key envelope.
+func fuzzSeed(f *testing.F) []byte {
+	h, err := NewHeader(testParams)
+	if err != nil {
+		f.Fatal(err)
+	}
+	hk, err := NewHardwareKey()
+	if err != nil {
+		f.Fatal(err)
+	}
+	for i, l := range []string{"a", "b"} {
+		if err := h.AddSlot(l, []byte{byte(i + 1), 2, 3}, bytes.Repeat([]byte{byte(i + 1)}, 32), hk); err != nil {
+			f.Fatal(err)
+		}
+	}
+	data, err := Encrypt(bytes.Repeat([]byte{7}, 32), h, sampleStore())
+	if err != nil {
+		f.Fatal(err)
+	}
+	return data
 }

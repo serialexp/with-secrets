@@ -11,13 +11,17 @@ This file is the orientation for working in the code.
 ## Key derivation (the core invariant)
 
 ```
-passKey   = Argon2id(passphrase, salt)                 # what you know
-hmacOut   = YubiKey hmac-secret(credID, hmacSalt)      # what you have (touch)
-masterKey = HKDF-SHA256(ikm=hmacOut, salt=passKey)     # both required
-ciphertext = XChaCha20-Poly1305(masterKey, secrets-json)
+passKey     = Argon2id(passphrase, salt)                   # what you know
+hmacOut     = YubiKey hmac-secret(slot.credID, hmacSalt)   # what you have (touch)
+hardwareKey = AEAD-Open(HKDF(hmacOut), slot.wrapped)       # random; one per store
+masterKey   = HKDF-SHA256(ikm=hardwareKey, salt=passKey)   # both required
+ciphertext  = XChaCha20-Poly1305(masterKey, secrets-json)
 ```
 
-Both factors are needed to derive `masterKey`; neither alone reveals anything.
+Envelope version 2 supports several YubiKeys: each registered key has a slot
+(label, credID, the hardware key wrapped under that key's hmac output); all
+share one `hmacSalt`. Both factors are needed to derive `masterKey`; neither
+alone reveals anything.
 Every write re-derives from scratch — no master key or plaintext is cached
 between operations (a session caches only `passKey`, still requiring a touch per
 change). Preserve this: don't add caching of the master key or plaintext, and
@@ -31,23 +35,40 @@ then verifies the new envelope reopens before returning it. `ParseHeader`
 range-checks Argon2id params, since they're used before the AEAD can reject a
 tampered header.
 
+Key management (`internal/store/keys.go`, `cmd/ws/key.go`) follows the same
+open-first / verify-after pattern: `AddKey` wraps the existing hardware key for
+a new slot; `RemoveKey` drops a slot and sets the header's `RekeyNeeded` flag
+(the removed key could still unwrap the unchanged hardware key from an old
+file); `Rekey` needs the hmac output of every slot, draws a fresh hardware key,
+rewraps all slots and clears the flag. `ws key rm` offers to re-key in the same
+save. Version 1 stores are only readable by `ws migrate` (`v1.go`); every other
+path returns `ErrNeedsMigration`.
+
+Before each touch, `fido.Find` silently probes the plugged-in devices
+(assertion with user presence off, no extension) to pick the one holding a
+store credential, so the prompt can name it; `fido.Enroll` picks the single
+device holding none of the store's credentials.
+
 ## Layout
 
 - `cmd/ws/` — CLI entry point and all command handlers (`main.go` is large: flag
   parsing, `init`/`set`/`rm`/`list`/`scopes`/`run`/`session`, TTY prompts, atomic
   writes). Subcommands split into `import.go`, `exchange.go`, `checklist.go`,
-  `rotate.go`. `storefile.go` owns reading, unlocking and saving the store:
+  `rotate.go`, `key.go` (`key list/add/rm/rekey`), `migrate.go`. `storefile.go` owns reading, unlocking and saving the store:
   **always save through `storeFile.save` / `commitStore`**, never
   `writeFileAtomic` on the store directly. Saving is compare-and-swap under a
   `store.wsec.lock` flock — the file must still match the bytes the command
   read — so concurrent writers (or a write racing `rotate`) can't clobber each
   other. The lock is held only around the compare + rename, never across prompts.
-- `internal/store/` — on-disk encrypted envelope (`WSEC`). Header + cleartext
+- `internal/store/` — on-disk encrypted envelope (`WSEC`): `store.go` (format,
+  key derivation), `secrets.go` (the decrypted `Store`), `keys.go` (rotate and
+  key operations on a whole envelope), `v1.go` (old-format reader for migrate). Header + cleartext
   name index are AEAD additional data, so tampering fails decryption. Header has
   a `version` byte for future formats. Only **values** are encrypted; scope and
   secret **names** live in a cleartext index so `list`/`scopes` need no touch.
 - `internal/fido/` — cgo wrapper over `libfido2` for the `hmac-secret` extension.
-  Non-resident credential (uses zero on-key slots); credID stored in the header.
+  Non-resident credentials (zero on-key slots); credIDs stored in the header.
+  `select.go` holds the pure device-choice logic (unit tested).
 - `internal/manifest/` — parses/maintains the committable `.secrets` file
   (`ENV_VAR=store-key` mappings + `# @scope NAME`). Names, never values.
 - `internal/exchange/` — one-time, forward-secret secret handoff between users

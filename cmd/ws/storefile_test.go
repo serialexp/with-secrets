@@ -139,10 +139,7 @@ func TestLockStoreExcludes(t *testing.T) {
 
 func TestStoreFileSaveThenSaveAgain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "store.wsec")
-	h, err := store.NewHeader(store.Params{Time: 1, Memory: 8 * 1024, Threads: 1}, []byte("cred"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	h, _ := testHeader(t)
 	key := bytes.Repeat([]byte{7}, 32)
 	st := store.NewStore()
 	data, err := store.Encrypt(key, h, st)
@@ -217,10 +214,7 @@ func TestCheckNewPassphrase(t *testing.T) {
 }
 
 func TestSessionKeyDetectsRotation(t *testing.T) {
-	h, err := store.NewHeader(store.Params{Time: 1, Memory: 8 * 1024, Threads: 1}, []byte("cred"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	h, _ := testHeader(t)
 	sk := sessionKey{kdf: h}
 
 	written := h
@@ -229,10 +223,8 @@ func TestSessionKeyDetectsRotation(t *testing.T) {
 		t.Errorf("an ordinary write should not invalidate the session: %v", err)
 	}
 
-	rotated, err := store.NewHeader(h.Params, h.CredID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rotated := h
+	rotated.Salt = bytes.Repeat([]byte{2}, len(h.Salt)) // as `ws rotate` draws a new salt
 	if err := sk.check(rotated); !errors.Is(err, errSessionRotated) {
 		t.Errorf("got %v, want errSessionRotated", err)
 	}
@@ -290,16 +282,12 @@ func TestLockStoreRefusesSymlink(t *testing.T) {
 
 // rotationFixture writes a real envelope (cheap Argon2 params, fake hmac output
 // standing in for the touch) and returns what a set and a rotate each need.
-func rotationFixture(t *testing.T) (path string, passKey, hmacOut, key []byte) {
+func rotationFixture(t *testing.T) (path string, passKey, hk, key []byte) {
 	t.Helper()
 	path = filepath.Join(t.TempDir(), "store.wsec")
-	h, err := store.NewHeader(store.Params{Time: 1, Memory: 8 * 1024, Threads: 1}, []byte("cred"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	hmacOut = bytes.Repeat([]byte{9}, 32)
+	h, hk := testHeader(t)
 	passKey = store.DerivePassKey([]byte("old"), h)
-	key, err = store.CombineKey(passKey, hmacOut)
+	key, err := store.CombineKey(passKey, hk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,13 +298,13 @@ func rotationFixture(t *testing.T) (path string, passKey, hmacOut, key []byte) {
 	if err := commitStore(path, nil, data); err != nil {
 		t.Fatal(err)
 	}
-	return path, passKey, hmacOut, key
+	return path, passKey, hk, key
 }
 
 // A `set` that read the store before a `rotate` saved must not write its
 // old-passphrase envelope back over the rotated one.
 func TestSetRacingRotateCannotRevertIt(t *testing.T) {
-	path, passKey, hmacOut, key := rotationFixture(t)
+	path, passKey, hk, key := rotationFixture(t)
 
 	setView, err := readStoreAt(path) // `ws set` reads…
 	if err != nil {
@@ -327,7 +315,7 @@ func TestSetRacingRotateCannotRevertIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rotated, err := store.Rotate(rotView.raw, passKey, hmacOut, []byte("new"), rotView.h.Params)
+	rotated, err := store.Rotate(rotView.raw, passKey, hk, []byte("new"), rotView.h.Params)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +336,7 @@ func TestSetRacingRotateCannotRevertIt(t *testing.T) {
 // And the other order: a rotate that read the store before a `set` saved must
 // not drop that set's change.
 func TestRotateRacingSetCannotDropIt(t *testing.T) {
-	path, passKey, hmacOut, key := rotationFixture(t)
+	path, passKey, hk, key := rotationFixture(t)
 
 	rotView, err := readStoreAt(path)
 	if err != nil {
@@ -366,7 +354,7 @@ func TestRotateRacingSetCannotDropIt(t *testing.T) {
 	}
 	saved := readTestFile(t, path)
 
-	rotated, err := store.Rotate(rotView.raw, passKey, hmacOut, []byte("new"), rotView.h.Params)
+	rotated, err := store.Rotate(rotView.raw, passKey, hk, []byte("new"), rotView.h.Params)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,10 +367,7 @@ func TestRotateRacingSetCannotDropIt(t *testing.T) {
 }
 
 func TestRefuseSamePassphrase(t *testing.T) {
-	h, err := store.NewHeader(store.Params{Time: 1, Memory: 8 * 1024, Threads: 1}, []byte("cred"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	h, _ := testHeader(t)
 	current := store.DerivePassKey([]byte("summer-2026"), h)
 	if err := refuseSamePassphrase([]byte("summer-2026"), current, h); !errors.Is(err, errSamePassphrase) {
 		t.Errorf("same passphrase: got %v, want errSamePassphrase", err)
@@ -390,4 +375,28 @@ func TestRefuseSamePassphrase(t *testing.T) {
 	if err := refuseSamePassphrase([]byte("autumn-2026"), current, h); err != nil {
 		t.Errorf("different passphrase: %v", err)
 	}
+}
+
+// testParams are Argon2id params cheap enough for tests.
+var testParams = store.Params{Time: 1, Memory: 8 * 1024, Threads: 1}
+
+// testHMAC stands in for the hmac-secret output of a fake YubiKey.
+func testHMAC(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+
+// testHeader returns a header with one registered key ("primary", whose touch
+// yields testHMAC(9)) and the hardware key wrapped for it.
+func testHeader(t *testing.T) (store.Header, []byte) {
+	t.Helper()
+	h, err := store.NewHeader(testParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hk, err := store.NewHardwareKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.AddSlot("primary", []byte("cred-primary"), testHMAC(9), hk); err != nil {
+		t.Fatal(err)
+	}
+	return h, hk
 }

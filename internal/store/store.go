@@ -1,17 +1,24 @@
 // Package store defines the on-disk encrypted secrets store.
 //
-// Envelope format (all integers big-endian):
+// Envelope format, version 2 (all integers big-endian):
 //
 //	magic        [4]byte   "WSEC"
-//	version      uint8     currently 1
+//	version      uint8     2
 //	argonTime    uint32    Argon2id iterations
 //	argonMemory  uint32    Argon2id memory in KiB
 //	argonThreads uint8     Argon2id parallelism
 //	salt         [16]byte  Argon2id salt (fixed until the passphrase is rotated)
-//	credIDLen    uint16
-//	credID       [credIDLen]byte   FIDO2 non-resident credential id
-//	hmacSalt     [32]byte  salt fed to the YubiKey hmac-secret extension
-//	nonce        [24]byte  XChaCha20-Poly1305 nonce (fresh per seal)
+//	flags        uint8     bit 0: re-key needed (a key was removed without a re-key)
+//	hmacSalt     [32]byte  salt fed to every YubiKey's hmac-secret extension
+//	slotCount    uint8     number of registered YubiKeys (1..8)
+//	slots        [slotCount]:
+//	    labelLen   uint8
+//	    label      [labelLen]byte  name of the key, e.g. "primary" (see ValidLabel)
+//	    credIDLen  uint16
+//	    credID     [credIDLen]byte FIDO2 non-resident credential id
+//	    wrapNonce  [24]byte        XChaCha20-Poly1305 nonce for this slot's wrap
+//	    wrapped    [48]byte        AEAD(kek, hardwareKey), see below
+//	nonce        [24]byte  XChaCha20-Poly1305 nonce for the payload (fresh per seal)
 //	indexLen     uint32
 //	index        [indexLen]byte    cleartext JSON: scope + secret NAMES (no values)
 //	ciphertext   [...]byte         AEAD(secrets-json)
@@ -19,35 +26,51 @@
 // The index is cleartext by design: it lets `list` and `scopes` enumerate scope
 // and secret names without a passphrase or a touch. Only values are encrypted.
 // Names are already visible in committed .secrets manifests, so this leaks
-// nothing new.
+// nothing new. Slot labels are cleartext for the same reason: `ws key list`
+// needs no touch.
 //
 // Key derivation combines two required factors:
 //
-//	passKey   = Argon2id(passphrase, salt, params)          // what you know
-//	hmacOut   = YubiKey hmac-secret(credID, hmacSalt)       // what you have (touch)
-//	masterKey = HKDF-SHA256(ikm=hmacOut, salt=passKey, info)
+//	passKey     = Argon2id(passphrase, salt, params)               // what you know
+//	hmacOut     = YubiKey hmac-secret(slot.credID, hmacSalt)       // what you have (touch)
+//	kek         = HKDF-SHA256(ikm=hmacOut, info="…/slot-kek")
+//	hardwareKey = XChaCha20-Poly1305-Open(kek, slot.wrapped, ad="…/slot" || credID)
+//	masterKey   = HKDF-SHA256(ikm=hardwareKey, salt=passKey, info="…/masterkey")
 //
-// Everything preceding the ciphertext — header and index — is authenticated as
-// AEAD additional data, so params, credential id, salts, and the name index
-// cannot be altered without failing the next decryption.
+// hardwareKey is a random 32-byte key; every slot holds a copy of it wrapped for
+// that slot's YubiKey, so a touch on any registered key yields it. It plays the
+// part the raw hmac-secret output played in version 1: on its own it opens
+// nothing, and the passphrase is still required for masterKey.
 //
-// Rotating the passphrase (Rotate) replaces salt and the Argon2id params and
-// re-seals the payload; credID and hmacSalt are kept, so the same YubiKey touch
-// keeps working and the hmac-secret factor is unchanged.
+// Everything preceding the ciphertext — header, slots and index — is
+// authenticated as AEAD additional data, so params, salts, flags, slots and the
+// name index cannot be altered without failing the next decryption. Adding or
+// removing a slot therefore needs masterKey, i.e. both factors.
+//
+// Key management (see keys.go) keeps these properties:
+//
+//   - Rotate (passphrase) replaces salt and params; slots and hardwareKey stay,
+//     so one touch on any key is enough.
+//   - AddKey wraps the existing hardwareKey for a new YubiKey.
+//   - RemoveKey drops a slot. The removed key could still unwrap hardwareKey from
+//     an old copy of the file, so the store is flagged "re-key needed".
+//   - Rekey draws a fresh hardwareKey and wraps it for every slot (a touch per
+//     key), clearing the flag.
+//
+// Version 1 stores (one YubiKey, masterKey = HKDF(hmacOut, passKey)) are only
+// read by Migrate, see v1.go.
 package store
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 
-	"crypto/sha256"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
@@ -55,14 +78,29 @@ import (
 
 const (
 	// Version is the current envelope version.
-	Version = 1
+	Version = 2
 
-	saltLen     = 16
-	hmacSaltLen = 32
-	keyLen      = 32
-	nonceLen    = chacha20poly1305.NonceSizeX // 24
+	saltLen        = 16
+	hmacSaltLen    = 32
+	keyLen         = 32
+	nonceLen       = chacha20poly1305.NonceSizeX // 24
+	wrappedLen     = keyLen + chacha20poly1305.Overhead
+	hardwareKeyLen = keyLen
+	hmacOutLen     = 32 // hmac-secret output for one salt
 
-	hkdfInfo = "with-secrets/v1/masterkey"
+	// MaxSlots is the most YubiKeys one store can register. Enrolling a key
+	// hands the authenticator every registered credential to exclude, and
+	// YubiKeys accept at most 8 credentials in one such list.
+	MaxSlots = 8
+	// MaxLabelLen is the longest allowed slot label.
+	MaxLabelLen = 32
+
+	flagRekeyNeeded = 1 << 0
+	knownFlags      = flagRekeyNeeded
+
+	hkdfInfo   = "with-secrets/v2/masterkey"
+	kekInfo    = "with-secrets/v2/slot-kek"
+	wrapADInfo = "with-secrets/v2/slot"
 
 	// Bounds on Argon2id params read from a file. They are used before the AEAD
 	// can reject a tampered header, so out-of-range values must be refused up
@@ -85,6 +123,26 @@ var (
 	ErrEmptyPassphrase = errors.New("store: passphrase must not be empty")
 	// ErrBadParams is returned when a header carries unusable Argon2id params.
 	ErrBadParams = errors.New("store: Argon2id parameters out of range")
+	// ErrNeedsMigration is returned by ParseHeader for a version 1 store.
+	ErrNeedsMigration = errors.New("store: this store uses the old version 1 format; run `ws migrate` to upgrade it")
+	// ErrBadSlots is returned when a header's YubiKey slots are malformed.
+	ErrBadSlots = errors.New("store: malformed YubiKey slots")
+	// ErrBadLabel is returned for an unusable slot label.
+	ErrBadLabel = errors.New("store: key label must be 1-32 characters of letters, digits, '.', '_' or '-'")
+	// ErrDuplicateLabel is returned when a label is already in use.
+	ErrDuplicateLabel = errors.New("store: a key with that label is already registered")
+	// ErrDuplicateCred is returned when a credential is already registered.
+	ErrDuplicateCred = errors.New("store: that YubiKey credential is already registered")
+	// ErrTooManySlots is returned when adding past MaxSlots.
+	ErrTooManySlots = errors.New("store: too many registered keys")
+	// ErrNoSuchKey is returned when no slot has the given label.
+	ErrNoSuchKey = errors.New("store: no registered key with that label")
+	// ErrLastKey is returned when removing the only registered key.
+	ErrLastKey = errors.New("store: refusing to remove the only registered key")
+	// ErrBadHMAC is returned for a YubiKey hmac-secret output that can't be
+	// real: the wrong length, or all zeros. Wrapping under it would let the
+	// passphrase alone open the store.
+	ErrBadHMAC = errors.New("store: unusable YubiKey hmac-secret output")
 )
 
 // Params holds the Argon2id cost parameters.
@@ -108,183 +166,34 @@ func (p Params) valid() bool {
 		p.Memory >= 8*uint32(p.Threads) && p.Memory <= maxArgonMemory
 }
 
-// Store is the decrypted secret store: a set of global secrets plus per-scope
-// buckets. A scope lookup falls back to global.
-type Store struct {
-	Global map[string]string            `json:"global"`
-	Scopes map[string]map[string]string `json:"scopes"`
-	// SenderPriv is the owner's persistent Ed25519 identity, used to sign secret
-	// handoff blobs (`ws send`). It is part of the encrypted payload, so it is
-	// protected by the same two factors as the secrets and never appears in the
-	// cleartext name index. Absent on stores created before the feature; filled
-	// lazily on first send.
-	SenderPriv []byte `json:"sender_priv,omitempty"`
+// Slot is one registered YubiKey: its credential and its wrapped copy of the
+// store's hardware key.
+type Slot struct {
+	Label     string
+	CredID    []byte
+	WrapNonce []byte
+	Wrapped   []byte
 }
 
-// NewStore returns an empty store with initialised maps.
-func NewStore() *Store {
-	return &Store{Global: map[string]string{}, Scopes: map[string]map[string]string{}}
-}
-
-// EnsureIdentity generates a persistent Ed25519 signing identity into the store
-// if one is not already present. It reports whether a new key was created (so the
-// caller knows it must reseal to persist it). Idempotent.
-func (s *Store) EnsureIdentity() (created bool, err error) {
-	if len(s.SenderPriv) == ed25519.PrivateKeySize {
-		return false, nil
-	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return false, err
-	}
-	s.SenderPriv = priv
-	return true, nil
-}
-
-// Identity returns the store's Ed25519 signing key, or ok=false if none is set.
-func (s *Store) Identity() (ed25519.PrivateKey, bool) {
-	if len(s.SenderPriv) != ed25519.PrivateKeySize {
-		return nil, false
-	}
-	return ed25519.PrivateKey(s.SenderPriv), true
-}
-
-func (s *Store) ensure() {
-	if s.Global == nil {
-		s.Global = map[string]string{}
-	}
-	if s.Scopes == nil {
-		s.Scopes = map[string]map[string]string{}
-	}
-}
-
-// SetGlobal stores a global secret.
-func (s *Store) SetGlobal(name, value string) {
-	s.ensure()
-	s.Global[name] = value
-}
-
-// Set stores a secret in the given scope (creating the scope if needed). An
-// empty scope targets the global bucket.
-func (s *Store) Set(scope, name, value string) {
-	s.ensure()
-	if scope == "" {
-		s.Global[name] = value
-		return
-	}
-	if s.Scopes[scope] == nil {
-		s.Scopes[scope] = map[string]string{}
-	}
-	s.Scopes[scope][name] = value
-}
-
-// Resolve looks up name in scope, then falls back to global.
-func (s *Store) Resolve(scope, name string) (string, bool) {
-	return s.ResolveChain([]string{scope}, name)
-}
-
-// ResolveChain looks up name across the given scopes in order (most specific
-// first), then falls back to global. The first hit wins. Empty scope names are
-// skipped, so a single "" scope resolves against global alone.
-func (s *Store) ResolveChain(scopes []string, name string) (string, bool) {
-	for _, scope := range scopes {
-		if scope == "" {
-			continue
-		}
-		if m, ok := s.Scopes[scope]; ok {
-			if v, ok := m[name]; ok {
-				return v, true
-			}
-		}
-	}
-	v, ok := s.Global[name]
-	return v, ok
-}
-
-// Remove deletes name from scope (empty scope = global). Returns whether it
-// existed. Empty scopes are pruned.
-func (s *Store) Remove(scope, name string) bool {
-	if scope == "" {
-		if _, ok := s.Global[name]; ok {
-			delete(s.Global, name)
-			return true
-		}
-		return false
-	}
-	m, ok := s.Scopes[scope]
-	if !ok {
-		return false
-	}
-	if _, ok := m[name]; !ok {
-		return false
-	}
-	delete(m, name)
-	if len(m) == 0 {
-		delete(s.Scopes, scope)
-	}
-	return true
-}
-
-// GlobalNames returns the sorted names of global secrets.
-func (s *Store) GlobalNames() []string { return sortedKeys(s.Global) }
-
-// ScopeNames returns the sorted names of secrets in the given scope.
-func (s *Store) ScopeNames(scope string) []string { return sortedKeys(s.Scopes[scope]) }
-
-// Index is the cleartext projection of the store's structure: which secret names
-// exist globally and per scope, with no values. It is embedded in the envelope
-// so names can be listed without decrypting.
-type Index struct {
-	Global []string            `json:"global"`
-	Scopes map[string][]string `json:"scopes"`
-}
-
-// Index builds the name index from the current store contents.
-func (s *Store) Index() Index {
-	idx := Index{Global: s.GlobalNames(), Scopes: map[string][]string{}}
-	for scope := range s.Scopes {
-		idx.Scopes[scope] = s.ScopeNames(scope)
-	}
-	return idx
-}
-
-// ScopeNames returns the sorted scope names present in the index.
-func (i Index) ScopeNames() []string {
-	out := make([]string, 0, len(i.Scopes))
-	for k := range i.Scopes {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// Header is the non-ciphertext portion of the envelope. CredID and HMACSalt are
-// fixed for the life of a store; Salt and Params are fixed until the passphrase
-// is rotated. Together they make both factors reproduce the same masterKey.
-// Nonce is regenerated on every Encrypt.
+// Header is the non-ciphertext portion of the envelope. Salt and Params are
+// fixed until the passphrase is rotated; HMACSalt is fixed for the life of the
+// store; Slots change when keys are added, removed or re-keyed. Nonce is
+// regenerated on every Encrypt.
 type Header struct {
-	Params   Params
-	Salt     []byte
-	CredID   []byte
-	HMACSalt []byte
-	Nonce    []byte
+	Params      Params
+	Salt        []byte
+	RekeyNeeded bool
+	HMACSalt    []byte
+	Slots       []Slot
+	Nonce       []byte
 }
 
-// NewHeader builds a header with fresh random salts and nonce for a new store.
-func NewHeader(params Params, credID []byte) (Header, error) {
+// NewHeader builds a header with fresh random salts and no slots, for a new
+// store. Register at least one key with AddSlot before sealing.
+func NewHeader(params Params) (Header, error) {
 	h := Header{
 		Params:   params,
 		Salt:     make([]byte, saltLen),
-		CredID:   append([]byte(nil), credID...),
 		HMACSalt: make([]byte, hmacSaltLen),
 		Nonce:    make([]byte, nonceLen),
 	}
@@ -297,9 +206,192 @@ func NewHeader(params Params, credID []byte) (Header, error) {
 	return h, nil
 }
 
+// NewHardwareKey returns a fresh random hardware key. The caller owns (and must
+// Zero) it.
+func NewHardwareKey() ([]byte, error) {
+	k := make([]byte, hardwareKeyLen)
+	if _, err := io.ReadFull(rand.Reader, k); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+// clone returns a deep copy of h, so it can be modified without touching the
+// caller's slices.
+func (h Header) clone() Header {
+	c := h
+	c.Salt = bytes.Clone(h.Salt)
+	c.HMACSalt = bytes.Clone(h.HMACSalt)
+	c.Nonce = bytes.Clone(h.Nonce)
+	c.Slots = make([]Slot, len(h.Slots))
+	for i, s := range h.Slots {
+		c.Slots[i] = Slot{
+			Label:     s.Label,
+			CredID:    bytes.Clone(s.CredID),
+			WrapNonce: bytes.Clone(s.WrapNonce),
+			Wrapped:   bytes.Clone(s.Wrapped),
+		}
+	}
+	return c
+}
+
+// CredIDs returns every slot's credential id, in slot order.
+func (h Header) CredIDs() [][]byte {
+	out := make([][]byte, len(h.Slots))
+	for i, s := range h.Slots {
+		out[i] = s.CredID
+	}
+	return out
+}
+
+// Labels returns every slot's label, in slot order.
+func (h Header) Labels() []string {
+	out := make([]string, len(h.Slots))
+	for i, s := range h.Slots {
+		out[i] = s.Label
+	}
+	return out
+}
+
+// SlotIndex returns the index of the slot with the given label, or -1.
+func (h Header) SlotIndex(label string) int {
+	for i, s := range h.Slots {
+		if s.Label == label {
+			return i
+		}
+	}
+	return -1
+}
+
+// ValidLabel reports whether s is usable as a slot label: 1 to MaxLabelLen
+// characters of ASCII letters, digits, '.', '_' or '-'.
+func ValidLabel(s string) bool {
+	if len(s) == 0 || len(s) > MaxLabelLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// AddSlot registers a YubiKey: it wraps hk under the key derived from hmacOut
+// (the hmac-secret output of credID with h.HMACSalt) and appends the slot.
+func (h *Header) AddSlot(label string, credID, hmacOut, hk []byte) error {
+	if !ValidLabel(label) {
+		return ErrBadLabel
+	}
+	if len(credID) == 0 {
+		return fmt.Errorf("%w: empty credential id", ErrBadSlots)
+	}
+	if len(credID) > 0xFFFF {
+		return ErrCredTooLong
+	}
+	if len(hk) != hardwareKeyLen {
+		return fmt.Errorf("store: hardware key must be %d bytes", hardwareKeyLen)
+	}
+	if len(h.Slots) >= MaxSlots {
+		return ErrTooManySlots
+	}
+	for _, s := range h.Slots {
+		if s.Label == label {
+			return ErrDuplicateLabel
+		}
+		if bytes.Equal(s.CredID, credID) {
+			return ErrDuplicateCred
+		}
+	}
+	slot := Slot{Label: label, CredID: bytes.Clone(credID)}
+	if err := slot.wrap(hmacOut, hk); err != nil {
+		return err
+	}
+	h.Slots = append(h.Slots, slot)
+	return nil
+}
+
+// slotKEK derives the key that wraps the hardware key for one YubiKey. Every
+// wrap and unwrap goes through here, so this is where an unusable hmacOut is
+// refused.
+func slotKEK(hmacOut []byte) ([]byte, error) {
+	if len(hmacOut) != hmacOutLen || allZero(hmacOut) {
+		return nil, ErrBadHMAC
+	}
+	r := hkdf.New(sha256.New, hmacOut, nil, []byte(kekInfo))
+	k := make([]byte, keyLen)
+	if _, err := io.ReadFull(r, k); err != nil {
+		return nil, err
+	}
+	return k, nil
+}
+
+func allZero(b []byte) bool {
+	var acc byte
+	for _, c := range b {
+		acc |= c
+	}
+	return acc == 0
+}
+
+// wrapAD binds a slot's wrap to its credential.
+func wrapAD(credID []byte) []byte {
+	ad := make([]byte, 0, len(wrapADInfo)+1+len(credID))
+	ad = append(ad, wrapADInfo...)
+	ad = append(ad, 0)
+	return append(ad, credID...)
+}
+
+// wrap seals hk for this slot under a fresh nonce.
+func (s *Slot) wrap(hmacOut, hk []byte) error {
+	kek, err := slotKEK(hmacOut)
+	if err != nil {
+		return err
+	}
+	defer Zero(kek)
+	aead, err := chacha20poly1305.NewX(kek)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, nonceLen)
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return err
+	}
+	s.WrapNonce = nonce
+	s.Wrapped = aead.Seal(nil, nonce, hk, wrapAD(s.CredID))
+	return nil
+}
+
+// UnwrapHardwareKey recovers the hardware key from slot i of h using that
+// slot's hmac-secret output. The caller owns (and must Zero) the result.
+func UnwrapHardwareKey(h Header, i int, hmacOut []byte) ([]byte, error) {
+	if i < 0 || i >= len(h.Slots) {
+		return nil, fmt.Errorf("%w: slot %d out of range", ErrBadSlots, i)
+	}
+	s := h.Slots[i]
+	kek, err := slotKEK(hmacOut)
+	if err != nil {
+		return nil, err
+	}
+	defer Zero(kek)
+	aead, err := chacha20poly1305.NewX(kek)
+	if err != nil {
+		return nil, err
+	}
+	hk, err := aead.Open(nil, s.WrapNonce, s.Wrapped, wrapAD(s.CredID))
+	if err != nil {
+		return nil, ErrDecrypt
+	}
+	return hk, nil
+}
+
 // SamePassKDF reports whether a and b stretch a passphrase identically (same
 // Argon2id salt and params), i.e. whether a passKey derived for one also applies
-// to the other. Ordinary writes keep this true; a passphrase rotation breaks it.
+// to the other. Ordinary writes and key changes keep this true; a passphrase
+// rotation breaks it.
 func SamePassKDF(a, b Header) bool {
 	return a.Params == b.Params && bytes.Equal(a.Salt, b.Salt)
 }
@@ -309,13 +401,17 @@ func SamePassKDF(a, b Header) bool {
 // be computed once and cached (e.g. for an interactive session) since on its own
 // it cannot decrypt anything without the YubiKey factor.
 func DerivePassKey(passphrase []byte, h Header) []byte {
-	return argon2.IDKey(passphrase, h.Salt, h.Params.Time, h.Params.Memory, h.Params.Threads, keyLen)
+	return stretch(passphrase, h.Params, h.Salt)
 }
 
-// CombineKey folds the YubiKey hmac-secret output into the cached passKey to
-// produce the 32-byte master key. Both factors are required.
-func CombineKey(passKey, hmacOut []byte) ([]byte, error) {
-	r := hkdf.New(sha256.New, hmacOut, passKey, []byte(hkdfInfo))
+func stretch(passphrase []byte, p Params, salt []byte) []byte {
+	return argon2.IDKey(passphrase, salt, p.Time, p.Memory, p.Threads, keyLen)
+}
+
+// CombineKey folds the hardware key (unwrapped with a YubiKey touch) into the
+// passKey to produce the 32-byte master key. Both factors are required.
+func CombineKey(passKey, hk []byte) ([]byte, error) {
+	r := hkdf.New(sha256.New, hk, passKey, []byte(hkdfInfo))
 	key := make([]byte, keyLen)
 	if _, err := io.ReadFull(r, key); err != nil {
 		return nil, err
@@ -323,20 +419,19 @@ func CombineKey(passKey, hmacOut []byte) ([]byte, error) {
 	return key, nil
 }
 
-// DeriveKey combines the passphrase and the YubiKey hmac-secret output into the
-// 32-byte master key. hmacOut is the raw output of the hmac-secret extension
-// obtained with h.CredID and h.HMACSalt.
-func DeriveKey(passphrase, hmacOut []byte, h Header) ([]byte, error) {
+// DeriveKey combines the passphrase and the hardware key into the 32-byte
+// master key.
+func DeriveKey(passphrase, hk []byte, h Header) ([]byte, error) {
 	passKey := DerivePassKey(passphrase, h)
 	defer Zero(passKey)
-	return CombineKey(passKey, hmacOut)
+	return CombineKey(passKey, hk)
 }
 
 // marshalHeader serialises the fixed header prefix (magic through nonce). Encrypt
 // appends the length-prefixed index to this to form the AEAD additional data.
 func marshalHeader(h Header) ([]byte, error) {
-	if len(h.CredID) > 0xFFFF {
-		return nil, ErrCredTooLong
+	if len(h.Slots) == 0 || len(h.Slots) > MaxSlots {
+		return nil, fmt.Errorf("%w: %d slots", ErrBadSlots, len(h.Slots))
 	}
 	var b bytes.Buffer
 	b.Write(magic[:])
@@ -345,82 +440,152 @@ func marshalHeader(h Header) ([]byte, error) {
 	_ = binary.Write(&b, binary.BigEndian, h.Params.Memory)
 	b.WriteByte(h.Params.Threads)
 	b.Write(h.Salt)
-	_ = binary.Write(&b, binary.BigEndian, uint16(len(h.CredID)))
-	b.Write(h.CredID)
+	var flags byte
+	if h.RekeyNeeded {
+		flags |= flagRekeyNeeded
+	}
+	b.WriteByte(flags)
 	b.Write(h.HMACSalt)
+	b.WriteByte(byte(len(h.Slots)))
+	for _, s := range h.Slots {
+		if !ValidLabel(s.Label) {
+			return nil, ErrBadLabel
+		}
+		if len(s.CredID) > 0xFFFF {
+			return nil, ErrCredTooLong
+		}
+		if len(s.WrapNonce) != nonceLen || len(s.Wrapped) != wrappedLen {
+			return nil, fmt.Errorf("%w: slot %q has no wrapped key", ErrBadSlots, s.Label)
+		}
+		b.WriteByte(byte(len(s.Label)))
+		b.WriteString(s.Label)
+		_ = binary.Write(&b, binary.BigEndian, uint16(len(s.CredID)))
+		b.Write(s.CredID)
+		b.Write(s.WrapNonce)
+		b.Write(s.Wrapped)
+	}
 	b.Write(h.Nonce)
 	return b.Bytes(), nil
 }
 
 // ParseHeader reads the header and cleartext index from data and returns them
 // along with the ciphertext and the authenticated prefix (AEAD additional data,
-// which spans the header and index).
+// which spans the header and index). A version 1 store yields ErrNeedsMigration.
 func ParseHeader(data []byte) (h Header, idx Index, ciphertext, aad []byte, err error) {
+	fail := func(e error) (Header, Index, []byte, []byte, error) {
+		return Header{}, Index{}, nil, nil, e
+	}
 	r := bytes.NewReader(data)
+	readN := func(n int) ([]byte, bool) {
+		b := make([]byte, n)
+		_, err := io.ReadFull(r, b)
+		return b, err == nil
+	}
 
 	var gotMagic [4]byte
 	if _, err = io.ReadFull(r, gotMagic[:]); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
 	}
 	if gotMagic != magic {
-		return Header{}, Index{}, nil, nil, ErrBadMagic
+		return fail(ErrBadMagic)
 	}
 
 	ver, err := r.ReadByte()
 	if err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
+	}
+	if ver == versionV1 {
+		return fail(ErrNeedsMigration)
 	}
 	if ver != Version {
-		return Header{}, Index{}, nil, nil, fmt.Errorf("%w: %d", ErrBadVersion, ver)
+		return fail(fmt.Errorf("%w: %d", ErrBadVersion, ver))
 	}
 
 	if err = binary.Read(r, binary.BigEndian, &h.Params.Time); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
 	}
 	if err = binary.Read(r, binary.BigEndian, &h.Params.Memory); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
 	}
 	if h.Params.Threads, err = r.ReadByte(); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
 	}
 	if !h.Params.valid() {
-		return Header{}, Index{}, nil, nil, fmt.Errorf("%w: %+v", ErrBadParams, h.Params)
+		return fail(fmt.Errorf("%w: %+v", ErrBadParams, h.Params))
 	}
 
-	h.Salt = make([]byte, saltLen)
-	if _, err = io.ReadFull(r, h.Salt); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+	var ok bool
+	if h.Salt, ok = readN(saltLen); !ok {
+		return fail(ErrTruncated)
+	}
+	flags, err := r.ReadByte()
+	if err != nil {
+		return fail(ErrTruncated)
+	}
+	if flags&^knownFlags != 0 {
+		return fail(fmt.Errorf("store: unknown header flags %#x", flags))
+	}
+	h.RekeyNeeded = flags&flagRekeyNeeded != 0
+	if h.HMACSalt, ok = readN(hmacSaltLen); !ok {
+		return fail(ErrTruncated)
 	}
 
-	var credLen uint16
-	if err = binary.Read(r, binary.BigEndian, &credLen); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+	n, err := r.ReadByte()
+	if err != nil {
+		return fail(ErrTruncated)
 	}
-	h.CredID = make([]byte, credLen)
-	if _, err = io.ReadFull(r, h.CredID); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+	if n == 0 || int(n) > MaxSlots {
+		return fail(fmt.Errorf("%w: %d slots", ErrBadSlots, n))
+	}
+	h.Slots = make([]Slot, n)
+	for i := range h.Slots {
+		ll, err := r.ReadByte()
+		if err != nil {
+			return fail(ErrTruncated)
+		}
+		label, ok := readN(int(ll))
+		if !ok {
+			return fail(ErrTruncated)
+		}
+		var credLen uint16
+		if err := binary.Read(r, binary.BigEndian, &credLen); err != nil {
+			return fail(ErrTruncated)
+		}
+		s := Slot{Label: string(label)}
+		if s.CredID, ok = readN(int(credLen)); !ok {
+			return fail(ErrTruncated)
+		}
+		if s.WrapNonce, ok = readN(nonceLen); !ok {
+			return fail(ErrTruncated)
+		}
+		if s.Wrapped, ok = readN(wrappedLen); !ok {
+			return fail(ErrTruncated)
+		}
+		if !ValidLabel(s.Label) || credLen == 0 {
+			return fail(fmt.Errorf("%w: slot %d", ErrBadSlots, i))
+		}
+		for _, prev := range h.Slots[:i] {
+			if prev.Label == s.Label || bytes.Equal(prev.CredID, s.CredID) {
+				return fail(fmt.Errorf("%w: duplicate slot %q", ErrBadSlots, s.Label))
+			}
+		}
+		h.Slots[i] = s
 	}
 
-	h.HMACSalt = make([]byte, hmacSaltLen)
-	if _, err = io.ReadFull(r, h.HMACSalt); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
-	}
-
-	h.Nonce = make([]byte, nonceLen)
-	if _, err = io.ReadFull(r, h.Nonce); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+	if h.Nonce, ok = readN(nonceLen); !ok {
+		return fail(ErrTruncated)
 	}
 
 	var idxLen uint32
 	if err = binary.Read(r, binary.BigEndian, &idxLen); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+		return fail(ErrTruncated)
 	}
-	idxBytes := make([]byte, idxLen)
-	if _, err = io.ReadFull(r, idxBytes); err != nil {
-		return Header{}, Index{}, nil, nil, ErrTruncated
+	if int64(idxLen) > int64(r.Len()) {
+		return fail(ErrTruncated)
 	}
+	idxBytes, _ := readN(int(idxLen))
 	if err = json.Unmarshal(idxBytes, &idx); err != nil {
-		return Header{}, Index{}, nil, nil, fmt.Errorf("store: malformed index: %w", err)
+		return fail(fmt.Errorf("store: malformed index: %w", err))
 	}
 	if idx.Scopes == nil {
 		idx.Scopes = map[string][]string{}
@@ -465,7 +630,6 @@ func Encrypt(key []byte, h Header, s *Store) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Seal appends ciphertext to aad's backing array copy; build explicitly.
 	sealed := aead.Seal(nil, nonce, plaintext, aad)
 
 	out := make([]byte, 0, len(aad)+len(sealed))
@@ -476,12 +640,15 @@ func Encrypt(key []byte, h Header, s *Store) ([]byte, error) {
 
 // Decrypt opens the ciphertext with key and returns the store.
 func Decrypt(key []byte, h Header, ciphertext, aad []byte) (*Store, error) {
-	plaintext, err := open(key, h, ciphertext, aad)
+	plaintext, err := open(key, h.Nonce, ciphertext, aad)
 	if err != nil {
 		return nil, err
 	}
 	defer Zero(plaintext)
+	return decode(plaintext)
+}
 
+func decode(plaintext []byte) (*Store, error) {
 	s := NewStore()
 	if err := json.Unmarshal(plaintext, s); err != nil {
 		return nil, err
@@ -490,87 +657,11 @@ func Decrypt(key []byte, h Header, ciphertext, aad []byte) (*Store, error) {
 	return s, nil
 }
 
-// Rotate re-seals the envelope data under a new passphrase and returns the
-// complete new envelope. oldPassKey is DerivePassKey(oldPassphrase, header of
-// data) and hmacOut the hmac-secret output from the touch for that header.
-//
-// Rotate first opens data with those factors, so it can only proceed when they
-// are provably correct — a wrong or zeroed hmacOut is refused rather than
-// sealing a store no YubiKey could ever reopen. The new header keeps the
-// credential id and hmac salt (the same touch keeps working, no second touch
-// needed) but gets a fresh Argon2id salt and the given params. Before
-// returning, the new envelope is parsed back and opened with a key derived
-// afresh from the new passphrase, so an envelope that fails to round-trip is
-// never handed back to be written over the old one.
-func Rotate(data, oldPassKey, hmacOut, newPassphrase []byte, params Params) ([]byte, error) {
-	if len(newPassphrase) == 0 {
-		return nil, ErrEmptyPassphrase
-	}
-	if !params.valid() {
-		return nil, fmt.Errorf("%w: %+v", ErrBadParams, params)
-	}
-
-	h, _, ct, aad, err := ParseHeader(data)
-	if err != nil {
-		return nil, err
-	}
-	oldKey, err := CombineKey(oldPassKey, hmacOut)
-	if err != nil {
-		return nil, err
-	}
-	s, err := Decrypt(oldKey, h, ct, aad)
-	Zero(oldKey)
-	if err != nil {
-		return nil, err
-	}
-
-	nh := Header{
-		Params:   params,
-		Salt:     make([]byte, saltLen),
-		CredID:   bytes.Clone(h.CredID),
-		HMACSalt: bytes.Clone(h.HMACSalt),
-	}
-	if _, err := io.ReadFull(rand.Reader, nh.Salt); err != nil {
-		return nil, err
-	}
-	key, err := DeriveKey(newPassphrase, hmacOut, nh)
-	if err != nil {
-		return nil, err
-	}
-	defer Zero(key)
-	out, err := Encrypt(key, nh, s)
-	if err != nil {
-		return nil, err
-	}
-
-	// Verify: parse what we are about to hand back and open it from scratch.
-	// The raw plaintext is zeroed rather than decoded, so verification leaves
-	// no extra copy of the secrets behind in memory.
-	ph, _, pct, paad, err := ParseHeader(out)
-	if err != nil {
-		return nil, fmt.Errorf("store: rotated envelope does not parse: %w", err)
-	}
-	if !bytes.Equal(ph.CredID, h.CredID) || !bytes.Equal(ph.HMACSalt, h.HMACSalt) {
-		return nil, errors.New("store: rotated envelope lost the YubiKey credential or hmac salt")
-	}
-	vkey, err := DeriveKey(newPassphrase, hmacOut, ph)
-	if err != nil {
-		return nil, err
-	}
-	defer Zero(vkey)
-	plain, err := open(vkey, ph, pct, paad)
-	if err != nil {
-		return nil, fmt.Errorf("store: rotated envelope does not reopen: %w", err)
-	}
-	Zero(plain)
-	return out, nil
-}
-
 // Check reports whether key opens the envelope, without decoding the payload
 // (the plaintext is zeroed immediately). Use it when only the factors need
 // validating, so no unzeroable copy of the secrets is left in memory.
 func Check(key []byte, h Header, ciphertext, aad []byte) error {
-	plaintext, err := open(key, h, ciphertext, aad)
+	plaintext, err := open(key, h.Nonce, ciphertext, aad)
 	if err != nil {
 		return err
 	}
@@ -580,12 +671,12 @@ func Check(key []byte, h Header, ciphertext, aad []byte) error {
 
 // open authenticates and decrypts the ciphertext, returning the raw plaintext
 // JSON. The caller owns (and must Zero) it.
-func open(key []byte, h Header, ciphertext, aad []byte) ([]byte, error) {
+func open(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(key)
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := aead.Open(nil, h.Nonce, ciphertext, aad)
+	plaintext, err := aead.Open(nil, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, ErrDecrypt
 	}

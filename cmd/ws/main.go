@@ -8,8 +8,13 @@
 //
 // Usage:
 //
-//	ws init                 create the store (passphrase + 2 touches)
+//	ws init [LABEL]         create the store (passphrase + 2 touches)
 //	ws rotate               change the passphrase (old passphrase + 1 touch)
+//	ws key list             list registered YubiKeys (no touch)
+//	ws key add LABEL        register another YubiKey
+//	ws key rm LABEL         unregister a YubiKey (optionally re-keying)
+//	ws key rekey            fresh hardware key, a touch on every YubiKey
+//	ws migrate [LABEL]      upgrade a version 1 store to the current format
 //	ws set  NAME            store a secret in the current scope
 //	ws -g set NAME          store a global secret
 //	ws rm   NAME            remove a secret from the current scope
@@ -87,6 +92,10 @@ func main() {
 		err = cmdInit(rest)
 	case "rotate":
 		err = cmdRotate(rest)
+	case "key":
+		err = cmdKey(rest)
+	case "migrate":
+		err = cmdMigrate(rest)
 	case "set":
 		err = cmdSet(global, rest)
 	case "rm":
@@ -127,8 +136,14 @@ func usage(w io.Writer) {
 	p := progName()
 	fmt.Fprintf(w, `with-secrets — local secrets behind a passphrase + YubiKey touch
 
-  %[1]s init                 create the store
+  %[1]s init [LABEL]         create the store (YubiKey label default: primary)
   %[1]s rotate               change the store passphrase (one touch)
+  %[1]s key list             list registered YubiKeys (no touch)
+  %[1]s key add LABEL        register another YubiKey (any one then unlocks)
+  %[1]s key rm LABEL [--rekey|--no-rekey]
+                            unregister a YubiKey
+  %[1]s key rekey            fresh hardware key (touch every registered YubiKey)
+  %[1]s migrate [LABEL]      upgrade a version 1 store to the current format
   %[1]s set  NAME            store a secret in the current project scope
   %[1]s -g set NAME          store a global secret
   %[1]s rm   NAME            remove a secret from the current scope
@@ -296,25 +311,57 @@ func randCDH() ([]byte, error) {
 	return b, err
 }
 
-// touchWithRetry runs a YubiKey touch operation. If no authenticator is
-// connected (fido.ErrNoDevice), it invokes reconnect — letting the user plug one
-// in — and retries, instead of failing outright. reconnect returns false to give
-// up, in which case the original fido.ErrNoDevice propagates.
-func touchWithRetry(op func() ([]byte, error), reconnect func() bool) ([]byte, error) {
+// touchWithRetry runs a YubiKey operation. If the right authenticator isn't
+// connected (see reconnectMessage), it invokes reconnect with the error —
+// letting the user plug one in — and retries, instead of failing outright.
+// reconnect returns false to give up, in which case that error propagates.
+func touchWithRetry[T any](op func() (T, error), reconnect func(error) bool) (T, error) {
 	for {
 		out, err := op()
-		if !errors.Is(err, fido.ErrNoDevice) {
+		if reconnectMessage(err) == "" {
 			return out, err
 		}
-		if !reconnect() {
+		if !reconnect(err) {
 			return out, err
 		}
 	}
 }
 
+// reconnectMessage says what to plug in (or unplug) after err, or "" when err
+// isn't about which authenticators are connected.
+func reconnectMessage(err error) string {
+	switch {
+	case errors.Is(err, fido.ErrNoDevice):
+		return "No YubiKey detected. Plug it in"
+	case errors.Is(err, fido.ErrNotRegistered):
+		return "None of the plugged-in YubiKeys is registered with this store. Plug in a registered one"
+	case errors.Is(err, fido.ErrNoNewDevice):
+		return "Every plugged-in YubiKey is already registered. Plug in the new one (the others can stay)"
+	case errors.Is(err, fido.ErrSeveralNewDevices):
+		return "More than one unregistered YubiKey is plugged in. Leave only the new one"
+	case errors.Is(err, fido.ErrUncheckable):
+		return "Several plugged-in security keys can't be checked without a touch. Unplug the ones not registered with this store"
+	}
+	return ""
+}
+
 // --- commands -------------------------------------------------------------
 
+// cmdInit creates an empty store protected by a new passphrase and one
+// YubiKey, registered as LABEL (default "primary"). More keys can be added
+// later with `ws key add`.
 func cmdInit(args []string) error {
+	if len(args) > 1 {
+		return errors.New("usage: with-secrets init [LABEL]")
+	}
+	label := defaultKeyLabel
+	if len(args) == 1 {
+		label = args[0]
+	}
+	if !store.ValidLabel(label) {
+		return store.ErrBadLabel
+	}
+
 	path, err := storePath()
 	if err != nil {
 		return err
@@ -331,58 +378,33 @@ func cmdInit(args []string) error {
 	}
 	defer store.Zero(pass)
 
-	cdh, err := randCDH()
+	h, err := store.NewHeader(store.DefaultParams())
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "Enrolling a credential — touch your YubiKey (1/2)…")
-	credID, err := touchWithRetry(func() ([]byte, error) {
-		return fido.Enroll(cdh)
-	}, promptReconnectKey)
-	if err != nil {
-		return err
-	}
-
-	h, err := store.NewHeader(store.DefaultParams(), credID)
-	if err != nil {
-		return err
-	}
-
-	cdh2, err := randCDH()
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(os.Stderr, "Deriving key — touch your YubiKey (2/2)…")
-	hmacOut, err := touchWithRetry(func() ([]byte, error) {
-		return fido.HMACSecret(credID, h.HMACSalt, cdh2)
-	}, promptReconnectKey)
+	credID, hmacOut, err := enrollKey(nil, h.HMACSalt)
 	if err != nil {
 		return err
 	}
 	defer store.Zero(hmacOut)
 
-	key, err := store.DeriveKey(pass, hmacOut, h)
-	if err != nil {
-		return err
-	}
-	defer store.Zero(key)
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
 	st := store.NewStore()
 	if _, err := st.EnsureIdentity(); err != nil {
 		return err
 	}
-	data, err := store.Encrypt(key, h, st)
+	data, err := store.Create(h, pass, label, credID, hmacOut, st)
 	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	// nil expected: refuse if another init created the store meanwhile.
 	if err := commitStore(path, nil, data); err != nil {
 		return err
 	}
-	fmt.Printf("Created empty store at %s\n", path)
+	fmt.Printf("Created empty store at %s, unlocked by your passphrase and YubiKey %q.\n", path, label)
+	fmt.Println("Register a spare YubiKey with `ws key add LABEL`.")
 	return nil
 }
 
@@ -695,6 +717,7 @@ func cmdSession(global bool, _ []string) error {
 	if err != nil {
 		return err
 	}
+	warnRekeyNeeded(f.h)
 
 	pass, err := readSecret("Passphrase: ")
 	if err != nil {
@@ -873,18 +896,23 @@ func promptYesNo(prompt string) (bool, error) {
 	return false, nil
 }
 
-// promptReconnectKey asks the user to connect an authenticator after a "no
-// device" error, returning true to retry. With no controlling terminal to ask on
-// (piped/non-interactive), it returns false so the caller fails fast instead of
-// looping forever.
-func promptReconnectKey() bool {
+// promptReconnectKey asks the user to connect the right authenticator after a
+// device error (see reconnectMessage), returning true to retry. With no
+// controlling terminal to ask on (piped/non-interactive), it returns false so
+// the caller fails fast instead of looping forever.
+func promptReconnectKey(cause error) bool {
+	return promptRetry(reconnectMessage(cause))
+}
+
+// promptRetry shows msg and asks whether to retry (Enter) or give up ('q').
+func promptRetry(msg string) bool {
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return false
 	}
 	defer tty.Close()
 
-	fmt.Fprint(tty, "No YubiKey detected. Plug it in and press Enter to retry, or 'q' to give up: ")
+	fmt.Fprintf(tty, "%s, then press Enter to retry, or 'q' to give up: ", msg)
 	line, err := bufio.NewReader(tty).ReadString('\n')
 	if err != nil {
 		// EOF (Ctrl-D) or read error — give up rather than loop.
