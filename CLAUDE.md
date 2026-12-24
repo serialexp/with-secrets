@@ -77,11 +77,12 @@ Requires **Go 1.25+** and **libfido2** (`brew install libfido2`). cgo talks to
 libfido2 directly — no third-party FIDO binding.
 
 ```sh
-go test ./...
-go build -o bin/ws ./cmd/ws     # or: go install ./cmd/ws
+just test       # go test -race ./..., go vet, gofmt check
+just build      # bin/ws, version dev-<commit>[-dirty]
+just install    # build into $WS_INSTALL_DIR (default ~/.local/bin), old binary kept as ws.prev
 ```
 
-Every package has table-driven `_test.go` tests. Run `go test ./...` after
+Every package has table-driven `_test.go` tests. Run `just test` after
 changes. Note: `bin/` and `*.wsec`/`*.wsx` are gitignored — never commit a real
 store or exchange blob.
 

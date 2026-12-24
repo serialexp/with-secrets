@@ -331,9 +331,13 @@ Requires Go 1.25+ and `libfido2` (`brew install libfido2`). cgo is used to talk
 to the audited libfido2 directly — no third-party FIDO binding.
 
 ```sh
-go test ./...
-go build -o bin/ws ./cmd/ws     # or: go install ./cmd/ws
+just test       # go test -race, go vet, gofmt check
+just build      # bin/ws, version dev-<commit>[-dirty]
+just install    # build and install to ~/.local/bin/ws (old one kept as ws.prev)
 ```
+
+`just install` honours `WS_INSTALL_DIR` like the install script. Without `just`:
+`go build -o bin/ws ./cmd/ws`.
 
 Releases are automated with [just-release](https://github.com/serialexp/just-release)
 and driven by conventional commits:
