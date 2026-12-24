@@ -96,3 +96,44 @@ func TestExcludeList(t *testing.T) {
 		})
 	}
 }
+
+func TestSupportsHMACSecretMC(t *testing.T) {
+	cases := []struct {
+		exts []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"credProtect", "hmac-secret"}, false},
+		{[]string{"hmac-secret", "hmac-secret-mc"}, true},
+		{[]string{"hmac-secret-mcx"}, false},
+	}
+	for _, c := range cases {
+		if got := supportsHMACSecretMC(c.exts); got != c.want {
+			t.Errorf("supportsHMACSecretMC(%v) = %v, want %v", c.exts, got, c.want)
+		}
+	}
+}
+
+func TestMCOutputUsable(t *testing.T) {
+	const up = 0x01
+	cases := []struct {
+		name    string
+		flags   uint8
+		present bool
+		length  int
+		want    bool
+	}{
+		{"touch only", up, true, 32, true},
+		{"user verified", up | flagUV, true, 32, false},
+		{"missing", up, false, 0, false},
+		{"two-salt output", up, true, 64, false},
+		{"short", up, true, 16, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := mcOutputUsable(c.flags, c.present, c.length); got != c.want {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}

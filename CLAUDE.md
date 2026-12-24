@@ -47,7 +47,10 @@ path returns `ErrNeedsMigration`.
 Before each touch, `fido.Find` silently probes the plugged-in devices
 (assertion with user presence off, no extension) to pick the one holding a
 store credential, so the prompt can name it; `fido.FindNew` picks the single
-device holding none of the store's credentials.
+device holding none of the store's credentials. Enrolment takes one touch when
+the device advertises `hmac-secret-mc` (the make-credential touch also returns
+the hmac output; discarded if the device did user verification, since that
+yields a different secret than ws's touch-only assertions), else two.
 
 ## Layout
 
@@ -94,7 +97,8 @@ implicitly.
 
 ## Build & test
 
-Requires **Go 1.25+** and **libfido2** (`brew install libfido2`). cgo talks to
+Requires **Go 1.25+** and **libfido2 1.17+** (`brew install libfido2`; 1.17 adds
+the `hmac-secret-mc` API used for one-touch enrolment). cgo talks to
 libfido2 directly — no third-party FIDO binding.
 
 ```sh

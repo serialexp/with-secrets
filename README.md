@@ -301,6 +301,11 @@ Deriving its key — touch the new YubiKey again (2/2)…
 Registered YubiKey "backup". Any registered key, with your passphrase, now unlocks the store.
 ```
 
+Keys that support the CTAP 2.2 `hmac-secret-mc` extension are registered with a
+single touch: the touch that creates the credential also returns the key's
+secret. Other keys need the second touch shown above. If a key advertises the
+extension but fails to use it, `ws` falls back to the two touches.
+
 Before each touch, `ws` checks silently (no touch, no blinking) which plugged-in
 key holds a credential for the store, so with several keys plugged in it tells
 you which one to touch. When enrolling, it picks the one plugged-in key that
@@ -394,7 +399,7 @@ Other platforms: build from source (below).
 
 ## Build
 
-Requires Go 1.25+ and `libfido2` (`brew install libfido2`). cgo is used to talk
+Requires Go 1.25+ and `libfido2` 1.17+ (`brew install libfido2`). cgo is used to talk
 to the audited libfido2 directly — no third-party FIDO binding.
 
 ```sh

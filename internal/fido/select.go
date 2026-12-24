@@ -105,3 +105,26 @@ func excludeList(exclude [][]byte, checked bool, limit int) ([][]byte, error) {
 	}
 	return nil, fmt.Errorf("fido: this security key can't be checked without a touch and accepts only %d of the store's %d credentials to exclude", limit, len(exclude))
 }
+
+// supportsHMACSecretMC reports whether an authenticator's extension list
+// includes hmac-secret-mc.
+func supportsHMACSecretMC(extensions []string) bool {
+	for _, e := range extensions {
+		if e == "hmac-secret-mc" {
+			return true
+		}
+	}
+	return false
+}
+
+// flagUV is the authenticator-data flag set when user verification was done.
+const flagUV = 0x04
+
+// mcOutputUsable reports whether an hmac-secret-mc output from makeCredential
+// can stand in for a later touch-only assertion: it must be present and a
+// single-salt output, and the authenticator must not have performed user
+// verification (with UV it evaluates a different secret than ws's assertions,
+// which never verify the user).
+func mcOutputUsable(authDataFlags uint8, present bool, length int) bool {
+	return present && length == outputLen && authDataFlags&flagUV == 0
+}

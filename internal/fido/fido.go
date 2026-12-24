@@ -121,22 +121,38 @@ func openDevice(path string) (*C.fido_dev_t, func(), error) {
 	return dev, closeFn, nil
 }
 
-// maxCredList is how many credentials the authenticator accepts in one allow
-// or exclude list, or 0 if it doesn't say.
-func maxCredList(dev *C.fido_dev_t) int {
+// devInfo is what an authenticator reports about itself (getInfo).
+type devInfo struct {
+	// maxCredList is how many credentials it accepts in one allow or exclude
+	// list, or 0 if it doesn't say.
+	maxCredList int
+	// extensions are the extension names it supports.
+	extensions []string
+}
+
+// deviceInfo asks the authenticator about itself; a failure yields the zero
+// devInfo (no limits known, no extensions assumed).
+func deviceInfo(dev *C.fido_dev_t) devInfo {
 	ci := C.fido_cbor_info_new()
 	if ci == nil {
-		return 0
+		return devInfo{}
 	}
 	defer C.fido_cbor_info_free(&ci)
 	if C.fido_dev_get_cbor_info(dev, ci) != C.FIDO_OK {
-		return 0
+		return devInfo{}
 	}
+	var info devInfo
 	n := C.fido_cbor_info_maxcredcntlst(ci)
 	if n > 1<<16 {
-		return 1 << 16
+		n = 1 << 16
 	}
-	return int(n)
+	info.maxCredList = int(n)
+	if ptr, cnt := C.fido_cbor_info_extensions_ptr(ci), C.fido_cbor_info_extensions_len(ci); ptr != nil {
+		for _, e := range unsafe.Slice(ptr, int(cnt)) {
+			info.extensions = append(info.extensions, C.GoString(e))
+		}
+	}
+	return info
 }
 
 // withC copies b into C memory for the duration of f. libfido2's setters copy
@@ -265,6 +281,25 @@ type NewDevice struct {
 	path    string
 	exclude [][]byte
 	checked bool
+	info    devInfo
+	noMC    bool
+}
+
+// ErrAlreadyRegistered is returned by Enroll when the key already holds one of
+// the store's credentials.
+var ErrAlreadyRegistered = errors.New("fido: this YubiKey is already registered with the store")
+
+// OneTouch reports whether Enroll will ask the key for its hmac-secret output
+// in the same touch that creates the credential: the key supports the
+// hmac-secret-mc extension (CTAP 2.2) and WithoutOneTouch wasn't used. Enroll
+// can still return no output, see there.
+func (d NewDevice) OneTouch() bool { return !d.noMC && supportsHMACSecretMC(d.info.extensions) }
+
+// WithoutOneTouch returns d with hmac-secret-mc disabled, for retrying a key
+// that advertises the extension but failed to enroll with it.
+func (d NewDevice) WithoutOneTouch() NewDevice {
+	d.noMC = true
+	return d
 }
 
 // FindNew silently (no touch) picks the one connected authenticator holding
@@ -280,7 +315,12 @@ func FindNew(exclude [][]byte) (NewDevice, error) {
 	if err != nil {
 		return NewDevice{}, err
 	}
-	return NewDevice{path: path, exclude: exclude, checked: checked}, nil
+	dev, closeDev, err := openDevice(path)
+	if err != nil {
+		return NewDevice{}, err
+	}
+	defer closeDev()
+	return NewDevice{path: path, exclude: exclude, checked: checked, info: deviceInfo(dev)}, nil
 }
 
 // Enroll creates a non-resident hmac-secret credential on this key and returns
@@ -288,33 +328,45 @@ func FindNew(exclude [][]byte) (NewDevice, error) {
 // 32-byte value (its content is irrelevant here; we do not verify
 // attestation). The store's credentials are also handed to the authenticator
 // as an exclude list, so it refuses to enroll twice.
-func (d NewDevice) Enroll(clientDataHash []byte) ([]byte, error) {
+//
+// When the key supports hmac-secret-mc (see OneTouch), the same touch also
+// evaluates hmac-secret for salt, and hmacOut is that output: the same value
+// a later assertion without user verification returns for this credential and
+// salt. hmacOut is nil when the key lacks the extension, or when it performed
+// user verification (its output would then differ from the touch-only
+// assertions ws uses); the caller then asks for a second touch. The caller
+// owns (and must zero) hmacOut.
+func (d NewDevice) Enroll(clientDataHash, salt []byte) (credID, hmacOut []byte, err error) {
 	if len(clientDataHash) != clientDataHashLen {
-		return nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
+		return nil, nil, fmt.Errorf("fido: client data hash must be %d bytes", clientDataHashLen)
+	}
+	if len(salt) != SaltLen {
+		return nil, nil, fmt.Errorf("fido: salt must be %d bytes", SaltLen)
 	}
 	dev, closeDev, err := openDevice(d.path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer closeDev()
-	exclude, err := excludeList(d.exclude, d.checked, maxCredList(dev))
+	exclude, err := excludeList(d.exclude, d.checked, d.info.maxCredList)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	withMC := d.OneTouch()
 
 	cred := C.fido_cred_new()
 	if cred == nil {
-		return nil, errors.New("fido: fido_cred_new failed")
+		return nil, nil, errors.New("fido: fido_cred_new failed")
 	}
 	defer C.fido_cred_free(&cred)
 
 	if code := C.fido_cred_set_type(cred, C.COSE_ES256); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set type", code)
+		return nil, nil, fidoErr("fido: set type", code)
 	}
 	if code := withC(clientDataHash, func(p *C.uchar, n C.size_t) C.int {
 		return C.fido_cred_set_clientdata_hash(cred, p, n)
 	}); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set clientdata hash", code)
+		return nil, nil, fidoErr("fido: set clientdata hash", code)
 	}
 
 	cRPID := C.CString(RelyingPartyID)
@@ -322,7 +374,7 @@ func (d NewDevice) Enroll(clientDataHash []byte) ([]byte, error) {
 	cRPName := C.CString(rpName)
 	defer C.free(unsafe.Pointer(cRPName))
 	if code := C.fido_cred_set_rp(cred, cRPID, cRPName); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set rp", code)
+		return nil, nil, fidoErr("fido: set rp", code)
 	}
 
 	cUserName := C.CString(RelyingPartyID)
@@ -330,43 +382,61 @@ func (d NewDevice) Enroll(clientDataHash []byte) ([]byte, error) {
 	if code := withC(userHandle, func(p *C.uchar, n C.size_t) C.int {
 		return C.fido_cred_set_user(cred, p, n, cUserName, cUserName, nil)
 	}); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set user", code)
+		return nil, nil, fidoErr("fido: set user", code)
 	}
 
 	for _, ex := range exclude {
 		if code := withC(ex, func(p *C.uchar, n C.size_t) C.int {
 			return C.fido_cred_exclude(cred, p, n)
 		}); code != C.FIDO_OK {
-			return nil, fidoErr("fido: exclude cred", code)
+			return nil, nil, fidoErr("fido: exclude cred", code)
 		}
 	}
 
-	if code := C.fido_cred_set_extensions(cred, C.FIDO_EXT_HMAC_SECRET); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set extensions", code)
+	ext := C.int(C.FIDO_EXT_HMAC_SECRET)
+	if withMC {
+		ext |= C.FIDO_EXT_HMAC_SECRET_MC
+		if code := withC(salt, func(p *C.uchar, n C.size_t) C.int {
+			return C.fido_cred_set_hmac_salt(cred, p, n)
+		}); code != C.FIDO_OK {
+			return nil, nil, fidoErr("fido: set hmac salt", code)
+		}
+	}
+	if code := C.fido_cred_set_extensions(cred, ext); code != C.FIDO_OK {
+		return nil, nil, fidoErr("fido: set extensions", code)
 	}
 	// Non-resident: nothing stored on the key; id lives in our envelope.
 	if code := C.fido_cred_set_rk(cred, C.FIDO_OPT_FALSE); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set rk", code)
+		return nil, nil, fidoErr("fido: set rk", code)
 	}
 	// No user verification (this key has no PIN); touch only.
 	if code := C.fido_cred_set_uv(cred, C.FIDO_OPT_OMIT); code != C.FIDO_OK {
-		return nil, fidoErr("fido: set uv", code)
+		return nil, nil, fidoErr("fido: set uv", code)
 	}
 
 	switch code := C.fido_dev_make_cred(dev, cred, nil); code {
 	case C.FIDO_OK:
 	case C.FIDO_ERR_CREDENTIAL_EXCLUDED:
-		return nil, errors.New("fido: this YubiKey is already registered with the store")
+		return nil, nil, ErrAlreadyRegistered
 	default:
-		return nil, fidoErr("fido: make credential", code)
+		return nil, nil, fidoErr("fido: make credential", code)
 	}
 
 	idPtr := C.fido_cred_id_ptr(cred)
 	idLen := C.fido_cred_id_len(cred)
 	if idPtr == nil || idLen == 0 {
-		return nil, errors.New("fido: authenticator returned empty credential id")
+		return nil, nil, errors.New("fido: authenticator returned empty credential id")
 	}
-	return C.GoBytes(unsafe.Pointer(idPtr), C.int(idLen)), nil
+	credID = C.GoBytes(unsafe.Pointer(idPtr), C.int(idLen))
+
+	if withMC {
+		outPtr := C.fido_cred_hmac_secret_ptr(cred)
+		outLen := int(C.fido_cred_hmac_secret_len(cred))
+		if mcOutputUsable(uint8(C.fido_cred_flags(cred)), outPtr != nil, outLen) {
+			hmacOut = C.GoBytes(unsafe.Pointer(outPtr), C.int(outLen))
+		}
+	}
+	return credID, hmacOut, nil
 }
 
 // Device is a connected YubiKey chosen by Find to answer for a store's
@@ -424,7 +494,7 @@ func (d Device) HMACSecret(salt, clientDataHash []byte) (int, []byte, error) {
 		return -1, nil, err
 	}
 	defer closeDev()
-	if limit := maxCredList(dev); limit > 0 && len(allow) > limit {
+	if limit := deviceInfo(dev).maxCredList; limit > 0 && len(allow) > limit {
 		return -1, nil, fmt.Errorf("fido: this security key can't be checked without a touch and accepts only %d of the store's %d credentials at once", limit, len(allow))
 	}
 

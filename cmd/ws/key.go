@@ -125,26 +125,45 @@ func cmdKeyAdd(args []string) error {
 }
 
 // enrollKey creates a credential on the one connected YubiKey that holds none
-// of exclude (the store's credentials; nil for a new store), then touches it
-// again for its hmac-secret output on hmacSalt. The caller owns (and must Zero)
-// hmacOut.
+// of exclude (the store's credentials; nil for a new store) and gets its
+// hmac-secret output on hmacSalt: from the same touch when the key supports
+// hmac-secret-mc, otherwise from a second touch. The caller owns (and must
+// Zero) hmacOut.
 func enrollKey(exclude [][]byte, hmacSalt []byte) (credID, hmacOut []byte, err error) {
 	cdh, err := randCDH()
 	if err != nil {
 		return nil, nil, err
 	}
-	credID, err = touchWithRetry(func() ([]byte, error) {
+	type enrolled struct{ credID, hmacOut []byte }
+	e, err := touchWithRetry(func() (enrolled, error) {
 		dev, err := fido.FindNew(exclude)
 		if err != nil {
-			return nil, err
+			return enrolled{}, err
+		}
+		if dev.OneTouch() {
+			fmt.Fprintln(os.Stderr, "Registering the new YubiKey — touch it…")
+			credID, hmacOut, err := dev.Enroll(cdh, hmacSalt)
+			if err == nil || errors.Is(err, fido.ErrAlreadyRegistered) {
+				return enrolled{credID, hmacOut}, err
+			}
+			// The key advertises one-touch enrolment but failed at it; fall
+			// back to the two-touch way rather than repeating the failure.
+			fmt.Fprintf(os.Stderr, "One-touch registration didn't work (%v).\n", err)
+			dev = dev.WithoutOneTouch()
 		}
 		fmt.Fprintln(os.Stderr, "Registering the new YubiKey — touch it (1/2)…")
-		return dev.Enroll(cdh)
+		credID, hmacOut, err := dev.Enroll(cdh, hmacSalt)
+		return enrolled{credID, hmacOut}, err
 	}, func(err error) bool {
 		return promptRetry(enrollReconnectMessage(err, exclude != nil))
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	credID = e.credID
+	if e.hmacOut != nil {
+		// The key returned its hmac-secret output with the same touch.
+		return credID, e.hmacOut, nil
 	}
 
 	cdh2, err := randCDH()
